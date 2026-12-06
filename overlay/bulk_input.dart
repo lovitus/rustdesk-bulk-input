@@ -27,23 +27,56 @@ class BulkInputButton extends StatefulWidget {
 }
 
 class _BulkInputButtonState extends State<BulkInputButton> {
-  Offset? _pos;
+  static final ValueNotifier<Offset?> _sharedPos = ValueNotifier<Offset?>(null);
   static String _draft = '';
   static BulkNewlineMode _mode = BulkNewlineMode.shiftEnter;
   final Set<SessionID> _sendingSessions = <SessionID>{};
   static final Set<SessionID> _globalSending = <SessionID>{};
 
   @override
+  void initState() {
+    super.initState();
+    _sharedPos.addListener(_onSharedPosChanged);
+  }
+
+  @override
+  void dispose() {
+    _sharedPos.removeListener(_onSharedPosChanged);
+    super.dispose();
+  }
+
+  void _onSharedPosChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
   Widget build(BuildContext context) {
     final size = MediaQuery.of(context).size;
-    final p = _pos ?? Offset(size.width - 64, size.height * 0.4);
+    final maxX = (size.width - 48.0).clamp(0.0, double.infinity);
+    final maxY = (size.height - 104.0).clamp(0.0, double.infinity);
+    // Keep initial default clear of top-right SessionSwitcherCapsule (y=10..48)
+    // and right-center FloatingWheel (y>=114 in landscape, y>=339 in portrait),
+    // with a fixed Y so transient viewport height changes never jitter it.
+    final defaultPos = Offset(
+      (size.width - 60.0).clamp(0.0, maxX),
+      60.0.clamp(0.0, maxY),
+    );
+    final raw = _sharedPos.value ?? defaultPos;
+    final p = Offset(
+      raw.dx.clamp(0.0, maxX),
+      raw.dy.clamp(0.0, maxY),
+    );
     return Positioned(
       left: p.dx,
       top: p.dy,
       child: GestureDetector(
-        onPanUpdate: (d) => setState(() => _pos = Offset(
-            (p.dx + d.delta.dx).clamp(0.0, size.width - 48),
-            (p.dy + d.delta.dy).clamp(0.0, size.height - 48))),
+        behavior: HitTestBehavior.opaque,
+        onPanUpdate: (d) {
+          _sharedPos.value = Offset(
+            (p.dx + d.delta.dx).clamp(0.0, maxX),
+            (p.dy + d.delta.dy).clamp(0.0, maxY),
+          );
+        },
         child: Material(
           color: Colors.black54,
           shape: const CircleBorder(),

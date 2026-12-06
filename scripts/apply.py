@@ -808,14 +808,16 @@ s = patch_once(
     'remote_page.dart sendPrompt',
 )
 
-# 5c. Inject floating BulkInputButton + SessionSwitcherCapsule into getBodyForMobile()
+# 5c. Inject floating BulkInputButton + SessionSwitcherCapsule at the top of
+# getBodyForMobile()'s Stack (after FloatingMouse / FloatingMouseWidgets) so
+# they are never covered or trapped underneath the up/down scroll wheel!
 if 'BulkInputButton(' not in s:
     i = s.find('Widget getBodyForMobile()')
     if i < 0:
         sys.exit('ANCHOR DRIFT: getBodyForMobile')
-    m = re.compile(r'^([ \t]*)if \(_ffi\.ffiModel\.touchMode\) \{', re.M).search(s, i)
+    m = re.compile(r'^([ \t]*)return paints;', re.M).search(s, i)
     if not m:
-        sys.exit('ANCHOR DRIFT: touchMode block')
+        sys.exit('ANCHOR DRIFT: getBodyForMobile return paints')
     ind = m.group(1)
     ins = (
         f"{ind}if (_ffi.ffiModel.keyboard) {{\n"

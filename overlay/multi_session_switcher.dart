@@ -597,18 +597,20 @@ class SessionSwitcherCapsule extends StatefulWidget {
 }
 
 class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
-  static Offset? _sharedPos;
+  static final ValueNotifier<Offset?> _sharedPos = ValueNotifier<Offset?>(null);
   final MobileSessionManager _mgr = MobileSessionManager.instance;
 
   @override
   void initState() {
     super.initState();
     _mgr.addListener(_rebuild);
+    _sharedPos.addListener(_rebuild);
   }
 
   @override
   void dispose() {
     _mgr.removeListener(_rebuild);
+    _sharedPos.removeListener(_rebuild);
     super.dispose();
   }
 
@@ -622,91 +624,155 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
     final count = _mgr.count;
     final idx = _mgr.activeIndex;
     final cur = _mgr.activeSession;
-    final defaultPos = Offset((size.width - 190).clamp(8.0, size.width), 10);
-    final rawPos = _sharedPos ?? defaultPos;
+    final hasMulti = count > 1;
+    final capsuleW = hasMulti ? 164.0 : 132.0;
+    final capsuleH = hasMulti ? 38.0 : 36.0;
+    final radius = capsuleH / 2;
+
+    final maxX = (size.width - capsuleW - 4.0).clamp(4.0, double.infinity);
+    final maxY = (size.height - capsuleH - 64.0).clamp(4.0, double.infinity);
+    final defaultPos = Offset((size.width - capsuleW - 10.0).clamp(4.0, maxX), 10.0);
+    final rawPos = _sharedPos.value ?? defaultPos;
     final p = Offset(
-      rawPos.dx.clamp(4.0, (size.width - 140).clamp(4.0, size.width)),
-      rawPos.dy.clamp(4.0, (size.height - 56).clamp(4.0, size.height)),
+      rawPos.dx.clamp(4.0, maxX),
+      rawPos.dy.clamp(4.0, maxY),
     );
 
     final label = cur?.resolveLabel() ?? widget.ffi.id;
-    final shortLabel =
-        label.length > 14 ? '${label.substring(0, 13)}…' : label;
 
     return Positioned(
       left: p.dx,
       top: p.dy,
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onPanUpdate: (d) {
-          setState(() {
-            _sharedPos = Offset(
-              (p.dx + d.delta.dx)
-                  .clamp(4.0, (size.width - 140).clamp(4.0, size.width)),
-              (p.dy + d.delta.dy)
-                  .clamp(4.0, (size.height - 56).clamp(4.0, size.height)),
-            );
-          });
+          _sharedPos.value = Offset(
+            (p.dx + d.delta.dx).clamp(4.0, maxX),
+            (p.dy + d.delta.dy).clamp(4.0, maxY),
+          );
         },
-        onDoubleTap: count > 1 ? _mgr.switchToPreviousUsed : null,
         child: Material(
-          color: Colors.black.withOpacity(0.68),
+          color: Colors.black.withOpacity(0.70),
           elevation: 4,
-          borderRadius: BorderRadius.circular(22),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(22),
-            onTap: () => _openSwitcherSheet(context),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (count > 1)
-                    _miniIconButton(
-                      icon: Icons.chevron_left,
-                      tooltip: 'Previous session',
-                      onTap: () => _mgr.cycle(-1),
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(radius),
+            side: BorderSide(color: Colors.white.withOpacity(0.15), width: 0.75),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: SizedBox(
+            width: capsuleW,
+            height: capsuleH,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // Background layer: full-width hostname (+ compact session index)
+                IgnorePointer(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Icon(
-                          count > 1 ? Icons.layers : Icons.devices,
-                          color: Colors.lightBlueAccent,
-                          size: 16,
-                        ),
-                        const SizedBox(width: 5),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 115),
-                          child: Text(
-                            count > 1
-                                ? '${idx + 1}/$count $shortLabel'
-                                : shortLabel,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
+                        if (hasMulti)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.layers,
+                                color: Colors.lightBlueAccent,
+                                size: 10,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                '${idx + 1}/$count',
+                                style: const TextStyle(
+                                  color: Colors.lightBlueAccent,
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.05,
+                                ),
+                              ),
+                              const Text(
+                                ' · +',
+                                style: TextStyle(
+                                  color: Colors.white54,
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.05,
+                                ),
+                              ),
+                            ],
+                          ),
+                        Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Colors.white.withOpacity(0.88),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            height: 1.15,
                           ),
                         ),
                       ],
                     ),
                   ),
-                  if (count > 1)
-                    _miniIconButton(
-                      icon: Icons.chevron_right,
-                      tooltip: 'Next session',
-                      onTap: () => _mgr.cycle(1),
+                ),
+                // Foreground layer: overlaid interactive buttons / wide edge switch zones
+                if (hasMulti)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _edgeSwitchZone(
+                        icon: Icons.chevron_left,
+                        tooltip: 'Previous session',
+                        isLeft: true,
+                        radius: radius,
+                        onTap: () => _mgr.cycle(-1),
+                      ),
+                      Expanded(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onDoubleTap: _mgr.switchToPreviousUsed,
+                          child: InkWell(
+                            onTap: () => _openSwitcherSheet(context),
+                            child: const SizedBox.expand(),
+                          ),
+                        ),
+                      ),
+                      _edgeSwitchZone(
+                        icon: Icons.chevron_right,
+                        tooltip: 'Next session',
+                        isLeft: false,
+                        radius: radius,
+                        onTap: () => _mgr.cycle(1),
+                      ),
+                    ],
+                  )
+                else
+                  InkWell(
+                    borderRadius: BorderRadius.circular(radius),
+                    onTap: () => _openSwitcherSheet(context, focusNew: true),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Icon(
+                            Icons.devices,
+                            color: Colors.lightBlueAccent.withOpacity(0.9),
+                            size: 14,
+                          ),
+                          Icon(
+                            Icons.add,
+                            color: Colors.white.withOpacity(0.92),
+                            size: 17,
+                          ),
+                        ],
+                      ),
                     ),
-                  _miniIconButton(
-                    icon: Icons.add,
-                    tooltip: 'Add / switch device',
-                    onTap: () => _openSwitcherSheet(context, focusNew: count <= 1),
                   ),
-                ],
-              ),
+              ],
             ),
           ),
         ),
@@ -714,19 +780,46 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
     );
   }
 
-  Widget _miniIconButton({
+  Widget _edgeSwitchZone({
     required IconData icon,
     required String tooltip,
+    required bool isLeft,
+    required double radius,
     required VoidCallback onTap,
   }) {
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(4),
-          child: Icon(icon, color: Colors.white, size: 18),
+    final borderRadius = isLeft
+        ? BorderRadius.horizontal(left: Radius.circular(radius))
+        : BorderRadius.horizontal(right: Radius.circular(radius));
+    return SizedBox(
+      width: 50,
+      child: Tooltip(
+        message: tooltip,
+        child: InkWell(
+          borderRadius: borderRadius,
+          onTap: onTap,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: isLeft ? Alignment.centerLeft : Alignment.centerRight,
+                end: isLeft ? Alignment.centerRight : Alignment.centerLeft,
+                colors: [
+                  Colors.black.withOpacity(0.42),
+                  Colors.transparent,
+                ],
+              ),
+            ),
+            child: Align(
+              alignment:
+                  isLeft ? Alignment.centerLeft : Alignment.centerRight,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: isLeft ? 4 : 0,
+                  right: isLeft ? 0 : 4,
+                ),
+                child: Icon(icon, color: Colors.white, size: 19),
+              ),
+            ),
+          ),
         ),
       ),
     );
