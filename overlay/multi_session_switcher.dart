@@ -5,12 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/pages/remote_page.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
 
 import 'bulk_input.dart';
@@ -498,6 +500,80 @@ class _MinimizedSessionsBanner extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Stateful drop-in replacement for upstream `BlockableOverlay` modeled on
+/// Flutter's `_WrappingOverlay`. Keeps the exact single-`Overlay` structure and
+/// tight sizing of `BlockableOverlay` while calling `markNeedsBuild()` on the
+/// underlying `OverlayEntry` in `didUpdateWidget`, so `RemotePage.setState` and
+/// `_ffi.ffiModel` updates always rebuild `Scaffold` / `BottomAppBar` /
+/// `GestureHelp` / `FloatingActionButton`.
+class SessionBlockableOverlay extends StatefulWidget {
+  final BlockableOverlayState state;
+  final Widget underlying;
+  final List<OverlayEntry>? upperLayer;
+
+  const SessionBlockableOverlay({
+    Key? key,
+    required this.state,
+    required this.underlying,
+    this.upperLayer,
+  }) : super(key: key);
+
+  @override
+  State<SessionBlockableOverlay> createState() =>
+      _SessionBlockableOverlayState();
+}
+
+class _SessionBlockableOverlayState extends State<SessionBlockableOverlay> {
+  late final OverlayEntry _underlyingEntry = OverlayEntry(
+    canSizeOverlay: true,
+    builder: (_) => widget.underlying,
+  );
+
+  late final OverlayEntry _middleBlockEntry = OverlayEntry(
+    builder: (_) => Obx(
+      () => Listener(
+        onPointerDown: (_) {
+          widget.state.onMiddleBlockedClick?.call();
+        },
+        child: Container(
+          color: widget.state.middleBlocked.value ? Colors.transparent : null,
+        ),
+      ),
+    ),
+  );
+
+  late final List<OverlayEntry> _initialEntries = [
+    _underlyingEntry,
+    _middleBlockEntry,
+    if (widget.upperLayer != null) ...widget.upperLayer!,
+  ];
+
+  @override
+  void didUpdateWidget(SessionBlockableOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _underlyingEntry.markNeedsBuild();
+  }
+
+  @override
+  void dispose() {
+    _underlyingEntry
+      ..remove()
+      ..dispose();
+    _middleBlockEntry
+      ..remove()
+      ..dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Overlay(
+      key: widget.state.key,
+      initialEntries: _initialEntries,
     );
   }
 }

@@ -565,8 +565,9 @@ s = patch_once(
     'remote_page.dart _handleLocalKeyEvent guard',
 )
 
-# Wrap RemotePage.build in per-session MultiProvider + persistent BlockableOverlay
-# so ImagePaint/CursorPaint/dialogs stay isolated per session even after first frame!
+# Wrap RemotePage.build in per-session MultiProvider + AnimatedBuilder(_ffi.ffiModel)
+# + persistent SessionBlockableOverlay so ImagePaint/CursorPaint/dialogs stay isolated
+# per session while setState() and _ffi.ffiModel updates rebuild Scaffold/BottomAppBar/FAB.
 if '/*multi_session_providers*/' not in s:
     s = patch_once(
         s,
@@ -585,15 +586,17 @@ if '/*multi_session_providers*/' not in s:
         ChangeNotifierProvider.value(value: _ffi.canvasModel),
         ChangeNotifierProvider.value(value: _ffi.recordingModel),
       ],
-      child: BlockableOverlay(
-        state: _blockableOverlayState,
-        underlying: WillPopScope(
-          onWillPop: () async {
-            clientClose(sessionId, _ffi);
-            return false;
-          },
-          child: Scaffold(""",
-        'remote_page.dart MultiProvider + BlockableOverlay open',
+      child: AnimatedBuilder(
+        animation: _ffi.ffiModel,
+        builder: (context, _) => SessionBlockableOverlay(
+          state: _blockableOverlayState,
+          underlying: WillPopScope(
+            onWillPop: () async {
+              clientClose(sessionId, _ffi);
+              return false;
+            },
+            child: Scaffold(""",
+        'remote_page.dart MultiProvider + SessionBlockableOverlay open',
     )
     s = patch_once(
         s,
@@ -607,11 +610,12 @@ if '/*multi_session_providers*/' not in s:
               ],
             )),
           )),
+          ),
         ),
       ),
     );
   }""",
-        'remote_page.dart MultiProvider + BlockableOverlay close',
+        'remote_page.dart MultiProvider + SessionBlockableOverlay close',
     )
 
 # Since BlockableOverlay now wraps the whole page permanently (matching Desktop RemotePage),
@@ -688,6 +692,7 @@ def _rewrite_remote_page_state(seg: str) -> str:
     for orig, token in kept:
         seg = seg.replace(orig, token)
     seg = seg.replace('gFFI', '_ffi')
+    seg = seg.replace('Provider.of<FfiModel>(context)', '_ffi.ffiModel')
     for orig, token in kept:
         seg = seg.replace(token, orig)
     return seg
@@ -838,14 +843,14 @@ if 'BulkInputButton(' not in s:
 if '/*multi_session_connecting_capsule*/' not in s:
     s = patch_once(
         s,
-        """      child: BlockableOverlay(
-        state: _blockableOverlayState,
-        underlying: WillPopScope(""",
-        """      child: BlockableOverlay(
-        state: _blockableOverlayState,
-        upperLayer: [
-          /*multi_session_connecting_capsule*/
-          OverlayEntry(
+        """        builder: (context, _) => SessionBlockableOverlay(
+          state: _blockableOverlayState,
+          underlying: WillPopScope(""",
+        """        builder: (context, _) => SessionBlockableOverlay(
+          state: _blockableOverlayState,
+          upperLayer: [
+            /*multi_session_connecting_capsule*/
+            OverlayEntry(
             builder: (ctx) => Obx(() {
               if (_ffi.ffiModel.waitForFirstImage.isFalse) {
                 return const Offstage();
