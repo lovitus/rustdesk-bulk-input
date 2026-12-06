@@ -96,7 +96,11 @@ jobs:
           flutter-version: ${{ needs.prepare.outputs.flutter }}
       - name: Unit tests
         run: |
-          mkdir -p t/lib t/test && cd t && cp ../patch/overlay/bulk_input_logic.dart lib/ && cp ../patch/overlay/bulk_input_logic_test.dart test/ && sed -i "s#import 'bulk_input_logic.dart'#import 'package:t/bulk_input_logic.dart'#" test/bulk_input_logic_test.dart
+          mkdir -p t/lib t/test && cd t
+          cp ../patch/overlay/bulk_input_logic.dart ../patch/overlay/multi_session_logic.dart lib/
+          cp ../patch/overlay/bulk_input_logic_test.dart ../patch/overlay/multi_session_logic_test.dart test/
+          sed -i "s#import 'bulk_input_logic.dart'#import 'package:t/bulk_input_logic.dart'#" test/bulk_input_logic_test.dart
+          sed -i "s#import 'multi_session_logic.dart'#import 'package:t/multi_session_logic.dart'#" test/multi_session_logic_test.dart
           printf 'name: t\nenvironment:\n  sdk: ">=3.0.0 <4.0.0"\ndev_dependencies:\n  test: any\n' > pubspec.yaml
           dart pub get && dart test
 
@@ -226,7 +230,16 @@ jobs:
         working-directory: up/flutter
         run: |
           flutter pub get
-          flutter analyze --no-fatal-infos --no-fatal-warnings lib/mobile/widgets/bulk_input.dart lib/mobile/widgets/bulk_input_logic.dart lib/mobile/pages/remote_page.dart
+          flutter analyze --no-fatal-infos --no-fatal-warnings \
+            lib/mobile/widgets/bulk_input.dart \
+            lib/mobile/widgets/bulk_input_logic.dart \
+            lib/mobile/widgets/multi_session_logic.dart \
+            lib/mobile/widgets/multi_session_switcher.dart \
+            lib/mobile/pages/remote_page.dart \
+            lib/main.dart \
+            lib/common.dart \
+            lib/common/widgets/dialog.dart \
+            lib/models/model.dart
       - name: Build APK
         working-directory: up
         env:
@@ -260,6 +273,7 @@ jobs:
           $BT/aapt dump badging "$APK" | grep -E "package: name='com.carriez.flutter_hbb.bulk'"
           # the new Dart code must be compiled into the AOT snapshot
           unzip -p "$APK" lib/${{ matrix.job.abi }}/libapp.so | grep -aq "BulkInputButton"
+          unzip -p "$APK" lib/${{ matrix.job.abi }}/libapp.so | grep -aq "SessionSwitcherCapsule"
           sha256sum "$APK" | tee "$APK.sha256"
       - uses: actions/upload-artifact@v4
         with:
@@ -279,5 +293,5 @@ jobs:
           T=${{ needs.prepare.outputs.tag }}
           gh release delete "$T" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
           gh release create "$T" out/* -R "$GITHUB_REPOSITORY" \
-            --title "RustDesk ${{ needs.prepare.outputs.ref }} + bulk input" \
-            --notes "Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input patch rev $(date +%F). Package id com.carriez.flutter_hbb.bulk (coexists with official app). Signed with this project's key."
+            --title "RustDesk ${{ needs.prepare.outputs.ref }} + bulk input & multi-session" \
+            --notes "Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input & multi-session switcher patch rev $(date +%F). Package id com.carriez.flutter_hbb.bulk (coexists with official app). Signed with this project's key."

@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
 import 'bulk_input_logic.dart';
+import 'multi_session_switcher.dart';
 
 /// True while the bulk dialog is open. RustDesk's remote page watches the
 /// soft keyboard and, on every change, steals focus back to its hidden input
@@ -28,7 +30,8 @@ class _BulkInputButtonState extends State<BulkInputButton> {
   Offset? _pos;
   static String _draft = '';
   static BulkNewlineMode _mode = BulkNewlineMode.shiftEnter;
-  static bool _sending = false;
+  final Set<SessionID> _sendingSessions = <SessionID>{};
+  static final Set<SessionID> _globalSending = <SessionID>{};
 
   @override
   Widget build(BuildContext context) {
@@ -54,19 +57,37 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     );
   }
 
-  bool _allowed(FFI ffi) =>
+  static bool _allowed(FFI ffi) =>
+      !ffi.closed &&
       ffi.ffiModel.keyboard &&
       !ffi.inputModel.isViewOnly &&
       ffi.inputModel.keyboardInputAllowed;
 
-  Future<void> _send(FFI ffi, ModalRoute<dynamic>? owner, String text) async {
-    if (_sending || !_allowed(ffi) || owner?.isActive == false) return;
-    _sending = true;
-    final mode = _mode; // fixed for the whole transmission
+  static bool _sessionAlive(FFI ffi, ModalRoute<dynamic>? owner) {
+    if (ffi.closed) return false;
+    if (MobileSessionManager.instance.containsSession(ffi.sessionId)) {
+      return true;
+    }
+    return owner?.isActive != false;
+  }
+
+  Future<void> _sendToOne(
+    FFI ffi,
+    ModalRoute<dynamic>? owner,
+    List<BulkOp> ops,
+    BulkNewlineMode mode,
+  ) async {
     final sid = ffi.sessionId;
+    if (_globalSending.contains(sid) ||
+        !_allowed(ffi) ||
+        !_sessionAlive(ffi, owner)) {
+      return;
+    }
+    _globalSending.add(sid);
+    _sendingSessions.add(sid);
     try {
-      for (final op in planBulkInput(text)) {
-        if (!_allowed(ffi) || owner?.isActive == false) return;
+      for (final op in ops) {
+        if (!_allowed(ffi) || !_sessionAlive(ffi, owner)) return;
         if (!op.newline) {
           await bind.sessionInputString(sessionId: sid, value: op.text);
           await Future.delayed(const Duration(milliseconds: 15));
@@ -88,8 +109,22 @@ class _BulkInputButtonState extends State<BulkInputButton> {
         await Future.delayed(const Duration(milliseconds: 25));
       }
     } finally {
-      _sending = false;
+      _sendingSessions.remove(sid);
+      _globalSending.remove(sid);
     }
+  }
+
+  Future<void> _sendTargets(
+    List<FFI> targets,
+    ModalRoute<dynamic>? owner,
+    String text,
+  ) async {
+    final mode = _mode;
+    final ops = planBulkInput(text);
+    if (ops.isEmpty) return;
+    await Future.wait(
+      targets.map((t) => _sendToOne(t, owner, ops, mode)),
+    );
   }
 
   Future<void> _open() async {
@@ -105,6 +140,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     final focus = FocusNode();
     var generation = 0;
     String? error;
+    var sendToAll = false;
     var initialShowScheduled = false;
     late final DialogRoute<void> route;
 
@@ -130,6 +166,9 @@ class _BulkInputButtonState extends State<BulkInputButton> {
           initialShowScheduled = true;
           WidgetsBinding.instance.addPostFrameCallback((_) => showKeyboard());
         }
+        final eligibleAll = MobileSessionManager.instance.activeFfis
+            .where(_allowed)
+            .toList(growable: false);
         return AlertDialog(
           title: const Text('Bulk input'),
           content: SingleChildScrollView(
@@ -145,7 +184,8 @@ class _BulkInputButtonState extends State<BulkInputButton> {
               if (error != null)
                 Padding(
                     padding: const EdgeInsets.only(top: 4),
-                    child: Text(error!, style: const TextStyle(color: Colors.red))),
+                    child:
+                        Text(error!, style: const TextStyle(color: Colors.red))),
               const SizedBox(height: 4),
               Row(children: [
                 IconButton(
@@ -180,6 +220,18 @@ class _BulkInputButtonState extends State<BulkInputButton> {
                   onChanged: (v) => setS(() => _mode = v ?? _mode),
                 )),
               ]),
+              if (eligibleAll.length > 1)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: sendToAll,
+                  onChanged: (v) => setS(() => sendToAll = v ?? false),
+                  title: Text(
+                    'Broadcast to all ${eligibleAll.length} connected devices',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
             ]),
           ),
           actions: [
@@ -189,12 +241,16 @@ class _BulkInputButtonState extends State<BulkInputButton> {
             TextButton(onPressed: () => c.clear(), child: const Text('Clear')),
             ElevatedButton(
                 onPressed: () {
-                  // reject BEFORE touching the draft, so nothing is lost
-                  if (_sending) {
+                  final targets = sendToAll && eligibleAll.length > 1
+                      ? eligibleAll
+                      : <FFI>[ffi];
+                  if (targets.any((t) => _globalSending.contains(t.sessionId))) {
                     setS(() => error = 'Previous send still running');
                     return;
                   }
-                  if (!_allowed(ffi) || owner?.isActive == false) {
+                  if (targets.isEmpty ||
+                      !targets.every(_allowed) ||
+                      !_sessionAlive(ffi, owner)) {
                     setS(() => error = 'Keyboard input not allowed');
                     return;
                   }
@@ -202,9 +258,11 @@ class _BulkInputButtonState extends State<BulkInputButton> {
                   c.removeListener(saveDraft);
                   _draft = '';
                   Navigator.pop(ctx);
-                  _send(ffi, owner, t);
+                  _sendTargets(targets, owner, t);
                 },
-                child: const Text('Send')),
+                child: Text(sendToAll && eligibleAll.length > 1
+                    ? 'Send (${eligibleAll.length})'
+                    : 'Send')),
           ],
         );
       }),
@@ -222,7 +280,9 @@ class _BulkInputButtonState extends State<BulkInputButton> {
       c.dispose();
       focus.dispose();
       bulkInputActive = false;
-      if (!kbWasVisible && owner?.isActive == true) {
+      final stillForeground =
+          MobileSessionManager.instance.isForegroundSession(ffi.sessionId);
+      if (!kbWasVisible && stillForeground && _sessionAlive(ffi, owner)) {
         ffi.invokeMethod('enable_soft_keyboard', false);
       }
     }

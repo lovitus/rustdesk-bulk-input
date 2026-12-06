@@ -1,70 +1,943 @@
 #!/usr/bin/env python3
-"""Apply the bulk-input patch to an upstream RustDesk checkout.
+"""Apply the bulk-input + multi-session quick-switcher patch to an upstream RustDesk checkout.
 Every step is anchored and idempotent; exits non-zero on upstream drift."""
-import re, shutil, sys, pathlib
+import pathlib
+import re
+import shutil
+import sys
 
 up = pathlib.Path(sys.argv[1])
 here = pathlib.Path(__file__).resolve().parent.parent / 'overlay'
 w = up / 'flutter/lib/mobile/widgets'
-for f in ('bulk_input.dart', 'bulk_input_logic.dart'):
+for f in (
+    'bulk_input.dart',
+    'bulk_input_logic.dart',
+    'multi_session_logic.dart',
+    'multi_session_switcher.dart',
+):
     shutil.copy(here / f, w / f)
 
-ffi = (up / 'src/flutter_ffi.rs').read_text()
-for fn in ('pub fn session_input_string', 'pub fn session_input_key'):
-    if fn not in ffi:
+ffi_rs = (up / 'src/flutter_ffi.rs').read_text()
+for fn in ('pub fn session_input_string', 'pub fn session_input_key', 'pub fn set_cur_session_id'):
+    if fn not in ffi_rs:
         sys.exit('ANCHOR DRIFT: missing ' + fn)
 
+
+def patch_once(text: str, old: str, new: str, what: str) -> str:
+    if new in text:
+        return text
+    if text.count(old) != 1:
+        sys.exit(f'ANCHOR DRIFT: {what} (count={text.count(old)})')
+    return text.replace(old, new, 1)
+
+
+def replace_range_anchored(
+    text: str,
+    start_anchor: str,
+    end_anchor: str,
+    transform,
+    what: str,
+) -> str:
+    si = text.find(start_anchor)
+    if si < 0:
+        sys.exit(f'ANCHOR DRIFT: start of {what}')
+    ei = text.find(end_anchor, si)
+    if ei < 0:
+        sys.exit(f'ANCHOR DRIFT: end of {what}')
+    segment = text[si:ei]
+    updated = transform(segment)
+    return text[:si] + updated + text[ei:]
+
+
+# ==============================================================================
+# 1. Patch flutter/lib/main.dart (wrap HomePage in MobileMultiSessionShell)
+# ==============================================================================
+main_path = up / 'flutter/lib/main.dart'
+ms = main_path.read_text()
+
+MAIN_IMP = "import 'mobile/widgets/multi_session_switcher.dart';\n"
+if MAIN_IMP not in ms:
+    ms = patch_once(
+        ms,
+        "import 'mobile/pages/home_page.dart';\n",
+        "import 'mobile/pages/home_page.dart';\n" + MAIN_IMP,
+        'main.dart home_page import',
+    )
+
+ms = patch_once(
+    ms,
+    "                  ? WebHomePage()\n                  : HomePage(),",
+    "                  ? WebHomePage()\n                  : MobileMultiSessionShell(home: HomePage()),",
+    'main.dart MobileMultiSessionShell',
+)
+main_path.write_text(ms)
+
+
+# ==============================================================================
+# 2. Patch flutter/lib/common.dart (connect, closeConnection, BackButton, Wakelock, msgBox)
+# ==============================================================================
+common_path = up / 'flutter/lib/common.dart'
+cs = common_path.read_text()
+
+COMMON_IMP = "import 'mobile/widgets/multi_session_switcher.dart';\n"
+if COMMON_IMP not in cs:
+    cs = patch_once(
+        cs,
+        "import 'mobile/pages/remote_page.dart';\n",
+        "import 'mobile/pages/remote_page.dart';\n" + COMMON_IMP,
+        'common.dart remote_page import',
+    )
+
+# 2a. closeConnection({String? id, SessionID? sessionId})
+cs = patch_once(
+    cs,
+    """closeConnection({String? id}) {
+  if (isAndroid || isIOS) {
+    () async {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+          overlays: SystemUiOverlay.values);
+      gFFI.chatModel.hideChatOverlay();
+      Navigator.popUntil(globalKey.currentContext!, ModalRoute.withName("/"));
+      stateGlobal.isInMainPage = true;
+    }();
+  }""",
+    """closeConnection({String? id, SessionID? sessionId}) {
+  if (isAndroid || isIOS) {
+    if (MobileSessionManager.instance
+        .closeSession(sessionId: sessionId, id: id)) {
+      return;
+    }
+    () async {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+          overlays: SystemUiOverlay.values);
+      gFFI.chatModel.hideChatOverlay();
+      Navigator.popUntil(globalKey.currentContext!, ModalRoute.withName("/"));
+      stateGlobal.isInMainPage = true;
+    }();
+  }""",
+    'common.dart closeConnection',
+)
+
+# 2b. OverlayDialogManager BackButtonInterceptor guard for background sessions
+cs = patch_once(
+    cs,
+    """    BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
+      if (backDismiss) {
+        close();
+      }
+      return true;
+    }, name: dialogTag);""",
+    """    BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
+      if ((isAndroid || isIOS) &&
+          !MobileSessionManager.instance
+              .shouldInterceptBackForDialogManager(this)) {
+        return false;
+      }
+      if (backDismiss) {
+        close();
+      }
+      return true;
+    }, name: dialogTag);""",
+    'common.dart BackButtonInterceptor guard',
+)
+
+# 2c. msgBox session-scoped closeConnection
+cs = patch_once(
+    cs,
+    """      dialogManager.dismissAll();
+      closeConnection();
+    }""",
+    """      dialogManager.dismissAll();
+      closeConnection(sessionId: sessionId);
+    }""",
+    'common.dart msgBox insecure closeConnection',
+)
+
+cs = patch_once(
+    cs,
+    """      if (!type.contains("custom") && desktopType != DesktopType.portForward) {
+        closeConnection();
+      }""",
+    """      if (!type.contains("custom") && desktopType != DesktopType.portForward) {
+        closeConnection(sessionId: sessionId);
+      }""",
+    'common.dart msgBox submit closeConnection',
+)
+
+# 2d. connect() -> MobileSessionManager.openOrSwitchSession on mobile
+cs = patch_once(
+    cs,
+    """      } else {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (BuildContext context) => RemotePage(
+                id: id,
+                loginMethod: loginMethod,
+                password: password,
+                isSharedPassword: isSharedPassword,
+                forceRelay: forceRelay),
+          ),
+        );
+      }""",
+    """      } else {
+        MobileSessionManager.instance.openOrSwitchSession(
+          id: id,
+          loginMethod: loginMethod,
+          password: password,
+          isSharedPassword: isSharedPassword,
+          forceRelay: forceRelay,
+        );
+      }""",
+    'common.dart connect RemotePage',
+)
+
+# 2e. WakelockManager reference counting on mobile too
+cs = patch_once(
+    cs,
+    """    if (isDesktop) {
+      _enabledKeys.add(key);
+    }""",
+    """    if (isDesktop || isMobile) {
+      _enabledKeys.add(key);
+    }""",
+    'common.dart WakelockManager.enable',
+)
+
+cs = patch_once(
+    cs,
+    """    if (isDesktop) {
+      _enabledKeys.remove(key);
+      if (_enabledKeys.isNotEmpty) {
+        return;
+      }
+    }""",
+    """    if (isDesktop || isMobile) {
+      _enabledKeys.remove(key);
+      if (_enabledKeys.isNotEmpty) {
+        return;
+      }
+    }""",
+    'common.dart WakelockManager.disable',
+)
+common_path.write_text(cs)
+
+
+# ==============================================================================
+# 3. Patch flutter/lib/common/widgets/dialog.dart (pass sessionId to closeConnection)
+# ==============================================================================
+dlg_path = up / 'flutter/lib/common/widgets/dialog.dart'
+ds = dlg_path.read_text()
+
+ds = patch_once(
+    ds,
+    """void clientClose(SessionID sessionId, FFI ffi) async {
+  if (allowAskForNoteAtEndOfConnection(ffi, true)) {
+    if (await showConnEndAuditDialogCloseCanceled(ffi: ffi)) {
+      return;
+    }
+    closeConnection();
+  }""",
+    """void clientClose(SessionID sessionId, FFI ffi) async {
+  if (allowAskForNoteAtEndOfConnection(ffi, true)) {
+    if (await showConnEndAuditDialogCloseCanceled(ffi: ffi)) {
+      return;
+    }
+    closeConnection(sessionId: sessionId);
+  }""",
+    'dialog.dart clientClose',
+)
+
+ds = patch_once(
+    ds,
+    """void wrongPasswordDialog(SessionID sessionId,
+    OverlayDialogManager dialogManager, type, title, text) {
+  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    cancel() {
+      close();
+      closeConnection();
+    }""",
+    """void wrongPasswordDialog(SessionID sessionId,
+    OverlayDialogManager dialogManager, type, title, text) {
+  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    cancel() {
+      close();
+      closeConnection(sessionId: sessionId);
+    }""",
+    'dialog.dart wrongPasswordDialog',
+)
+
+ds = patch_once(
+    ds,
+    """  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    cancel() {
+      close();
+      closeConnection();
+    }""",
+    """  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    cancel() {
+      close();
+      closeConnection(sessionId: sessionId);
+    }""",
+    'dialog.dart _connectDialog cancel',
+)
+
+ds = patch_once(
+    ds,
+    """        dialogManager.showLoading(translate('Logging in...'),
+            onCancel: closeConnection);""",
+    """        dialogManager.showLoading(translate('Logging in...'),
+            onCancel: () => closeConnection(sessionId: sessionId));""",
+    'dialog.dart _connectDialog loading cancel',
+)
+
+ds = patch_once(
+    ds,
+    """void showWaitAcceptDialog(SessionID sessionId, String type, String title,
+    String text, OverlayDialogManager dialogManager) {
+  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    onCancel() {
+      closeConnection();
+    }""",
+    """void showWaitAcceptDialog(SessionID sessionId, String type, String title,
+    String text, OverlayDialogManager dialogManager) {
+  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    onCancel() {
+      closeConnection(sessionId: sessionId);
+    }""",
+    'dialog.dart showWaitAcceptDialog',
+)
+
+ds = patch_once(
+    ds,
+    """void enter2FaDialog(
+    SessionID sessionId, OverlayDialogManager dialogManager) async {
+  final controller = TextEditingController();
+  final RxBool submitReady = false.obs;
+  final RxBool trustThisDevice = false.obs;
+
+  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    cancel() {
+      close();
+      closeConnection();
+    }
+
+    submit() {
+      gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
+      close();
+      dialogManager.showLoading(translate('Logging in...'),
+          onCancel: closeConnection);
+    }""",
+    """void enter2FaDialog(
+    SessionID sessionId, OverlayDialogManager dialogManager) async {
+  final controller = TextEditingController();
+  final RxBool submitReady = false.obs;
+  final RxBool trustThisDevice = false.obs;
+
+  dialogManager.dismissAll();
+  dialogManager.show((setState, close, context) {
+    cancel() {
+      close();
+      closeConnection(sessionId: sessionId);
+    }
+
+    submit() {
+      gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
+      close();
+      dialogManager.showLoading(translate('Logging in...'),
+          onCancel: () => closeConnection(sessionId: sessionId));
+    }""",
+    'dialog.dart enter2FaDialog',
+)
+dlg_path.write_text(ds)
+
+
+# ==============================================================================
+# 4. Patch flutter/lib/models/model.dart (pass sessionId in FfiModel dialogs)
+# ==============================================================================
+model_path = up / 'flutter/lib/models/model.dart'
+mds = model_path.read_text()
+
+mds = replace_range_anchored(
+    mds,
+    '  showMsgBox(SessionID sessionId, String type, String title, String text,',
+    '  void showPrivacyFailedDialog(',
+    lambda seg: seg.replace(
+        'closeConnection();', 'closeConnection(sessionId: sessionId);'
+    ).replace(
+        'onCancel: closeConnection);',
+        'onCancel: () => closeConnection(sessionId: sessionId));',
+    ),
+    'model.dart FfiModel closeConnection sessionId',
+)
+model_path.write_text(mds)
+
+
+# ==============================================================================
+# 5. Patch flutter/lib/mobile/pages/remote_page.dart (per-session FFI + capsule + bulk)
+# ==============================================================================
 p = up / 'flutter/lib/mobile/pages/remote_page.dart'
 s = p.read_text()
 
-def once(old, new, what):
-    global s
-    if s.count(old) != 1:
-        sys.exit('ANCHOR DRIFT: ' + what)
-    s = s.replace(old, new, 1)
+for imp in (
+    "import 'package:flutter_hbb/mobile/widgets/bulk_input.dart';\n",
+    "import 'package:flutter_hbb/mobile/widgets/multi_session_switcher.dart';\n",
+):
+    if imp not in s:
+        s = patch_once(
+            s,
+            "import 'package:flutter/material.dart';\n",
+            "import 'package:flutter/material.dart';\n" + imp,
+            'remote_page.dart import ' + imp.strip(),
+        )
 
-IMP = "import 'package:flutter_hbb/mobile/widgets/bulk_input.dart';\n"
-if IMP not in s:
-    once("import 'package:flutter/material.dart';\n",
-         "import 'package:flutter/material.dart';\n" + IMP, 'material import')
+# 5a. RemotePage widget constructor & fields: accept optional sessionId & ffi
+s = patch_once(
+    s,
+    """class RemotePage extends StatefulWidget {
+  RemotePage(
+      {Key? key,
+      required this.id,
+      this.loginMethod = '',
+      this.password,
+      this.isSharedPassword,
+      this.forceRelay})
+      : super(key: key);
 
-# floating button
+  final String id;
+  final String loginMethod;
+  final String? password;
+  final bool? isSharedPassword;
+  final bool? forceRelay;
+
+  @override
+  State<RemotePage> createState() => _RemotePageState(id);
+}""",
+    """class RemotePage extends StatefulWidget {
+  RemotePage(
+      {Key? key,
+      required this.id,
+      this.sessionId,
+      this.ffi,
+      this.loginMethod = '',
+      this.password,
+      this.isSharedPassword,
+      this.forceRelay})
+      : super(key: key);
+
+  final String id;
+  final SessionID? sessionId;
+  final FFI? ffi;
+  final String loginMethod;
+  final String? password;
+  final bool? isSharedPassword;
+  final bool? forceRelay;
+
+  @override
+  State<RemotePage> createState() => _RemotePageState(id, ffi);
+}""",
+    'remote_page.dart RemotePage constructor',
+)
+
+# 5b. _RemotePageState fields, constructor, initState, dispose, lifecycle
+s = patch_once(
+    s,
+    """  InputModel get inputModel => gFFI.inputModel;
+  SessionID get sessionId => gFFI.sessionId;
+
+  final TextEditingController _textController =
+      TextEditingController(text: initText);
+
+  _RemotePageState(String id) {
+    initSharedStates(id);
+    gFFI.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
+    gFFI.dialogManager.loadMobileActionsOverlayVisible();
+  }""",
+    """  late final FFI _ffi;
+  bool get _isDedicatedSession => !identical(_ffi, gFFI);
+  bool get _isForegroundSession =>
+      !_isDedicatedSession ||
+      MobileSessionManager.instance.isForegroundSession(sessionId);
+
+  InputModel get inputModel => _ffi.inputModel;
+  SessionID get sessionId => _ffi.sessionId;
+
+  final TextEditingController _textController =
+      TextEditingController(text: initText);
+
+  _RemotePageState(String id, FFI? sessionFfi) {
+    _ffi = sessionFfi ?? gFFI;
+    initSharedStates(id);
+    _ffi.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
+    _ffi.dialogManager.loadMobileActionsOverlayVisible();
+  }""",
+    'remote_page.dart _RemotePageState setup',
+)
+
+# Guard global updateEventListener so dedicated sessions do NOT hijack gFFI server events
+s = patch_once(
+    s,
+    "    gFFI.ffiModel.updateEventListener(sessionId, widget.id);\n",
+    "    if (!_isDedicatedSession) {\n      gFFI.ffiModel.updateEventListener(sessionId, widget.id);\n    }\n",
+    'remote_page.dart updateEventListener guard',
+)
+
+# Pass sessionId on loading cancel
+s = patch_once(
+    s,
+    """      gFFI.dialogManager
+          .showLoading(translate('Connecting...'), onCancel: closeConnection);""",
+    """      _ffi.dialogManager.showLoading(translate('Connecting...'),
+          onCancel: () => closeConnection(sessionId: sessionId));""",
+    'remote_page.dart Connecting loading cancel',
+)
+
+# Guard dispose() so closing one session while another session is foregrounded
+# does NOT restore system bars or force-enable Android soft keyboard over the active session!
+s = patch_once(
+    s,
+    """    await gFFI.invokeMethod("enable_soft_keyboard", true);
+    _mobileFocusNode.dispose();
+    _physicalFocusNode.dispose();
+    clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
+    _waylandKeyboardGateWorker?.dispose();
+    inputModel.keyboardInputAllowed = true;
+    await gFFI.close();
+    _timer?.cancel();
+    _iosKeyboardWorkaroundTimer?.cancel();
+    gFFI.dialogManager.dismissAll();
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+        overlays: SystemUiOverlay.values);""",
+    """    if (!MobileSessionManager.instance.hasForegroundSession) {
+      await _ffi.invokeMethod("enable_soft_keyboard", true);
+    }
+    _mobileFocusNode.dispose();
+    _physicalFocusNode.dispose();
+    clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
+    _waylandKeyboardGateWorker?.dispose();
+    inputModel.keyboardInputAllowed = true;
+    await _ffi.close();
+    _timer?.cancel();
+    _iosKeyboardWorkaroundTimer?.cancel();
+    _ffi.dialogManager.dismissAll();
+    if (!MobileSessionManager.instance.hasForegroundSession) {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+          overlays: SystemUiOverlay.values);
+    }""",
+    'remote_page.dart dispose multi-session guard',
+)
+
+# Guard didChangeAppLifecycleState so only foreground session syncs clipboard
+s = patch_once(
+    s,
+    """  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      trySyncClipboard();
+    }
+  }""",
+    """  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _isForegroundSession) {
+      trySyncClipboard();
+    }
+  }""",
+    'remote_page.dart didChangeAppLifecycleState guard',
+)
+
+# Guard _handleLocalKeyEvent so backgrounded sessions don't receive hardware keystrokes
+s = patch_once(
+    s,
+    """  bool _handleLocalKeyEvent(KeyEvent event) => handleMobileLocalKeyEvent(event,
+      remoteFocused: _physicalFocusNode.hasPrimaryFocus, inputModel: inputModel);""",
+    """  bool _handleLocalKeyEvent(KeyEvent event) => !_isForegroundSession
+      ? false
+      : handleMobileLocalKeyEvent(event,
+          remoteFocused: _physicalFocusNode.hasPrimaryFocus,
+          inputModel: inputModel);""",
+    'remote_page.dart _handleLocalKeyEvent guard',
+)
+
+# Wrap RemotePage.build in per-session MultiProvider + persistent BlockableOverlay
+# so ImagePaint/CursorPaint/dialogs stay isolated per session even after first frame!
+if '/*multi_session_providers*/' not in s:
+    s = patch_once(
+        s,
+        """    return WillPopScope(
+      onWillPop: () async {
+        clientClose(sessionId, gFFI);
+        return false;
+      },
+      child: Scaffold(""",
+        """    return MultiProvider(
+      /*multi_session_providers*/
+      providers: [
+        ChangeNotifierProvider.value(value: _ffi.ffiModel),
+        ChangeNotifierProvider.value(value: _ffi.imageModel),
+        ChangeNotifierProvider.value(value: _ffi.cursorModel),
+        ChangeNotifierProvider.value(value: _ffi.canvasModel),
+        ChangeNotifierProvider.value(value: _ffi.recordingModel),
+      ],
+      child: BlockableOverlay(
+        state: _blockableOverlayState,
+        underlying: WillPopScope(
+          onWillPop: () async {
+            clientClose(sessionId, _ffi);
+            return false;
+          },
+          child: Scaffold(""",
+        'remote_page.dart MultiProvider + BlockableOverlay open',
+    )
+    s = patch_once(
+        s,
+        """                })
+              ],
+            )),
+          )),
+    );
+  }""",
+        """                })
+              ],
+            )),
+          )),
+        ),
+      ),
+    );
+  }""",
+        'remote_page.dart MultiProvider + BlockableOverlay close',
+    )
+
+# Since BlockableOverlay now wraps the whole page permanently (matching Desktop RemotePage),
+# replace emptyOverlay(MyTheme.canvasColor) in bottomNavigationBar with simple Container(color: MyTheme.canvasColor)
+# so GlobalKey(_blockableOverlayState.key) is never duplicated or unmounted!
+if '/*multi_session_bottom_nav*/' not in s:
+    s = patch_once(
+        s,
+        """          bottomNavigationBar: Obx(() => Stack(
+                alignment: Alignment.bottomCenter,
+                children: [
+                  gFFI.ffiModel.pi.isSet.isTrue &&
+                          gFFI.ffiModel.waitForFirstImage.isTrue
+                      ? emptyOverlay(MyTheme.canvasColor)
+                      : () {
+                          gFFI.ffiModel.tryShowAndroidActionsOverlay();
+                          return Offstage();
+                        }(),
+                  _bottomWidget(),
+                  gFFI.ffiModel.pi.isSet.isFalse
+                      ? emptyOverlay(MyTheme.canvasColor)
+                      : Offstage(),
+                ],
+              )),""",
+        """          bottomNavigationBar: Obx(() => Stack(
+                /*multi_session_bottom_nav*/
+                alignment: Alignment.bottomCenter,
+                children: [
+                  _ffi.ffiModel.pi.isSet.isTrue &&
+                          _ffi.ffiModel.waitForFirstImage.isTrue
+                      ? Container(color: MyTheme.canvasColor)
+                      : () {
+                          _ffi.ffiModel.tryShowAndroidActionsOverlay();
+                          return Offstage();
+                        }(),
+                  _bottomWidget(),
+                  _ffi.ffiModel.pi.isSet.isFalse
+                      ? Container(color: MyTheme.canvasColor)
+                      : Offstage(),
+                ],
+              )),""",
+        'remote_page.dart bottomNavigationBar overlay fix',
+    )
+
+# Pass _ffi to KeyHelpTools and showOptions and sendPrompt
+s = patch_once(
+    s,
+    "showOptions(context, widget.id, gFFI.dialogManager);",
+    "showOptions(context, widget.id, _ffi.dialogManager, ffi: _ffi);",
+    'remote_page.dart showOptions call',
+)
+
+s = patch_once(
+    s,
+    """              return KeyHelpTools(
+                  keyboardIsVisible: keyboardVisibilityController.isVisible &&
+                      (_showEdit || chatKeyboardRequested),
+                  showGestureHelp: _showGestureHelp);""",
+    """              return KeyHelpTools(
+                  ffi: _ffi,
+                  keyboardIsVisible: keyboardVisibilityController.isVisible &&
+                      (_showEdit || chatKeyboardRequested),
+                  showGestureHelp: _showGestureHelp);""",
+    'remote_page.dart KeyHelpTools call',
+)
+
+# Replace remaining gFFI -> _ffi inside _RemotePageState
+def _rewrite_remote_page_state(seg: str) -> str:
+    kept = (
+        ('!identical(_ffi, gFFI)', '__KEEP_IDENTICAL_GFFI__'),
+        ('sessionFfi ?? gFFI', '__KEEP_SESSION_FALLBACK_GFFI__'),
+        ('gFFI.ffiModel.updateEventListener(sessionId, widget.id);', '__KEEP_GLOBAL_LISTENER__'),
+    )
+    for orig, token in kept:
+        seg = seg.replace(orig, token)
+    seg = seg.replace('gFFI', '_ffi')
+    for orig, token in kept:
+        seg = seg.replace(token, orig)
+    return seg
+
+
+s = replace_range_anchored(
+    s,
+    'class _RemotePageState extends State<RemotePage>',
+    'class KeyHelpTools extends StatefulWidget {',
+    _rewrite_remote_page_state,
+    'remote_page.dart _RemotePageState gFFI -> _ffi',
+)
+
+# Patch KeyHelpTools, showOptions, and sendPrompt to use session FFI instead of gFFI
+s = patch_once(
+    s,
+    """class KeyHelpTools extends StatefulWidget {
+  final bool keyboardIsVisible;
+  final bool showGestureHelp;
+
+  /// need to show by external request, etc [keyboardIsVisible] or [changeTouchMode]
+  bool get requestShow => keyboardIsVisible || showGestureHelp;
+
+  KeyHelpTools(
+      {required this.keyboardIsVisible, required this.showGestureHelp});""",
+    """class KeyHelpTools extends StatefulWidget {
+  final FFI? ffi;
+  final bool keyboardIsVisible;
+  final bool showGestureHelp;
+
+  /// need to show by external request, etc [keyboardIsVisible] or [changeTouchMode]
+  bool get requestShow => keyboardIsVisible || showGestureHelp;
+
+  KeyHelpTools(
+      {this.ffi,
+      required this.keyboardIsVisible,
+      required this.showGestureHelp});""",
+    'remote_page.dart KeyHelpTools definition',
+)
+
+s = patch_once(
+    s,
+    "  InputModel get inputModel => gFFI.inputModel;",
+    "  FFI get _ffi => widget.ffi ?? gFFI;\n  InputModel get inputModel => _ffi.inputModel;",
+    'remote_page.dart _KeyHelpToolsState _ffi getter',
+)
+
+s = replace_range_anchored(
+    s,
+    'class _KeyHelpToolsState extends State<KeyHelpTools> {',
+    'class ImagePaint extends StatelessWidget {',
+    lambda seg: seg.replace('widget.ffi ?? gFFI', '__W_FFI__')
+    .replace('gFFI', '_ffi')
+    .replace('__W_FFI__', 'widget.ffi ?? gFFI')
+    .replace("sendPrompt(isMac, 'VK_C')", "sendPrompt(isMac, 'VK_C', ffi: _ffi)")
+    .replace("sendPrompt(isMac, 'VK_V')", "sendPrompt(isMac, 'VK_V', ffi: _ffi)")
+    .replace("sendPrompt(isMac, 'VK_S')", "sendPrompt(isMac, 'VK_S', ffi: _ffi)"),
+    'remote_page.dart _KeyHelpToolsState gFFI -> _ffi',
+)
+
+s = patch_once(
+    s,
+    """void showOptions(
+    BuildContext context, String id, OverlayDialogManager dialogManager) async {""",
+    """void showOptions(
+    BuildContext context, String id, OverlayDialogManager dialogManager,
+    {FFI? ffi}) async {
+  final sessionFfi = ffi ?? gFFI;""",
+    'remote_page.dart showOptions signature',
+)
+
+s = replace_range_anchored(
+    s,
+    '  final sessionFfi = ffi ?? gFFI;\n',
+    'TTextMenu? getVirtualDisplayMenu(FFI ffi, String id) {',
+    lambda seg: seg.replace('final sessionFfi = ffi ?? gFFI;', '__S_FFI__')
+    .replace('gFFI', 'sessionFfi')
+    .replace('__S_FFI__', 'final sessionFfi = ffi ?? gFFI;'),
+    'remote_page.dart showOptions body gFFI -> sessionFfi',
+)
+
+s = patch_once(
+    s,
+    """void sendPrompt(bool isMac, String key) {
+  final old = isMac ? gFFI.inputModel.command : gFFI.inputModel.ctrl;
+  if (isMac) {
+    gFFI.inputModel.command = true;
+  } else {
+    gFFI.inputModel.ctrl = true;
+  }
+  gFFI.inputModel.inputKey(key);
+  if (isMac) {
+    gFFI.inputModel.command = old;
+  } else {
+    gFFI.inputModel.ctrl = old;
+  }
+}""",
+    """void sendPrompt(bool isMac, String key, {FFI? ffi}) {
+  final target = (ffi ?? gFFI).inputModel;
+  final old = isMac ? target.command : target.ctrl;
+  if (isMac) {
+    target.command = true;
+  } else {
+    target.ctrl = true;
+  }
+  target.inputKey(key);
+  if (isMac) {
+    target.command = old;
+  } else {
+    target.ctrl = old;
+  }
+}""",
+    'remote_page.dart sendPrompt',
+)
+
+# 5c. Inject floating BulkInputButton + SessionSwitcherCapsule into getBodyForMobile()
 if 'BulkInputButton(' not in s:
     i = s.find('Widget getBodyForMobile()')
     if i < 0:
         sys.exit('ANCHOR DRIFT: getBodyForMobile')
-    m = re.compile(r'^([ \t]*)if \(gFFI\.ffiModel\.touchMode\) \{', re.M).search(s, i)
+    m = re.compile(r'^([ \t]*)if \(_ffi\.ffiModel\.touchMode\) \{', re.M).search(s, i)
     if not m:
         sys.exit('ANCHOR DRIFT: touchMode block')
     ind = m.group(1)
-    ins = (f"{ind}if (gFFI.ffiModel.keyboard) {{\n"
-           f"{ind}  paints.add(BulkInputButton(\n"
-           f"{ind}    ffi: gFFI,\n"
-           f"{ind}    onAcquireKeyboard: () {{\n"
-           f"{ind}      _timer?.cancel();\n"
-           f"{ind}      _iosKeyboardWorkaroundTimer?.cancel();\n"
-           f"{ind}    }},\n"
-           f"{ind}  ));\n"
-           f"{ind}}}\n")
-    s = s[:m.start()] + ins + s[m.start():]
+    ins = (
+        f"{ind}if (_ffi.ffiModel.keyboard) {{\n"
+        f"{ind}  paints.add(BulkInputButton(\n"
+        f"{ind}    ffi: _ffi,\n"
+        f"{ind}    onAcquireKeyboard: () {{\n"
+        f"{ind}      _timer?.cancel();\n"
+        f"{ind}      _iosKeyboardWorkaroundTimer?.cancel();\n"
+        f"{ind}    }},\n"
+        f"{ind}  ));\n"
+        f"{ind}}}\n"
+        f"{ind}paints.add(SessionSwitcherCapsule(\n"
+        f"{ind}  ffi: _ffi,\n"
+        f"{ind}  onAcquireKeyboard: () {{\n"
+        f"{ind}    _timer?.cancel();\n"
+        f"{ind}    _iosKeyboardWorkaroundTimer?.cancel();\n"
+        f"{ind}  }},\n"
+        f"{ind}));\n"
+    )
+    s = s[: m.start()] + ins + s[m.start() :]
 
-# keyboard-ownership guards
+# Expose Switch / Home action chips in BlockableOverlay's upperLayer while waiting for
+# connection / password / 2FA so the user can always switch back to other live sessions
+# or minimize to Home even if a dialog is currently blocking the screen!
+if '/*multi_session_connecting_capsule*/' not in s:
+    s = patch_once(
+        s,
+        """      child: BlockableOverlay(
+        state: _blockableOverlayState,
+        underlying: WillPopScope(""",
+        """      child: BlockableOverlay(
+        state: _blockableOverlayState,
+        upperLayer: [
+          /*multi_session_connecting_capsule*/
+          OverlayEntry(
+            builder: (ctx) => Obx(() {
+              if (_ffi.ffiModel.waitForFirstImage.isFalse) {
+                return const Offstage();
+              }
+              return Positioned(
+                top: 0,
+                right: 0,
+                child: SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (MobileSessionManager.instance.count > 1)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: ActionChip(
+                                backgroundColor: Colors.black87,
+                                avatar: const Icon(Icons.swap_horiz,
+                                    color: Colors.lightBlueAccent, size: 16),
+                                label: Text(
+                                  'Switch (${MobileSessionManager.instance.count})',
+                                  style: const TextStyle(
+                                      color: Colors.white, fontSize: 12),
+                                ),
+                                onPressed: MobileSessionManager
+                                    .instance.switchToPreviousUsed,
+                              ),
+                            ),
+                          ActionChip(
+                            backgroundColor: Colors.black87,
+                            avatar: const Icon(Icons.home_outlined,
+                                color: Colors.white70, size: 16),
+                            label: const Text(
+                              'Home',
+                              style:
+                                  TextStyle(color: Colors.white, fontSize: 12),
+                            ),
+                            onPressed:
+                                MobileSessionManager.instance.minimizeToHome,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ),
+        ],
+        underlying: WillPopScope(""",
+        'remote_page.dart connecting switcher upperLayer',
+    )
+
+# 5d. Keyboard-ownership guards (prevent soft keyboard race when BulkInput or Switcher sheet is open)
 G = '/*bulk*/'
-def guard(sig, line):
+
+
+def guard(sig: str, line: str) -> None:
     global s
-    if G in s.split(sig, 1)[-1][:120]:
+    if G in s.split(sig, 1)[-1][:160]:
         return
-    once(sig + '\n', sig + '\n' + line + ' ' + G + '\n', sig)
+    s = patch_once(s, sig + '\n', sig + '\n' + line + ' ' + G + '\n', sig)
 
-guard('  void onSoftKeyboardChanged(bool visible) {', '    if (!mounted || bulkInputActive) return;')
-guard('  void _openKeyboardUnlocked() {', '    if (!mounted || bulkInputActive) return;')
-guard('void _disableAndroidSoftKeyboard({bool? isKeyboardVisible}) {', '  if (bulkInputActive) return;')
 
-gate = ('    // Ensure soft keyboard is not active before user confirms.\n'
-        '    _showEdit = false;\n')
+guard(
+    '  void onSoftKeyboardChanged(bool visible) {',
+    '    if (!mounted || !_isForegroundSession || bulkInputActive) return;',
+)
+guard(
+    '  void _openKeyboardUnlocked() {',
+    '    if (!mounted || !_isForegroundSession || bulkInputActive) return;',
+)
+guard(
+    'void _disableAndroidSoftKeyboard({bool? isKeyboardVisible}) {',
+    '  if (bulkInputActive) return;',
+)
+
+gate = (
+    '    // Ensure soft keyboard is not active before user confirms.\n'
+    '    _showEdit = false;\n'
+)
 if gate + '    if (bulkInputActive) {' not in s:
-    once(gate, gate + '    if (bulkInputActive) {\n      setState(() {});\n      return;\n    }\n',
-         'wayland gate')
+    s = patch_once(
+        s,
+        gate,
+        gate
+        + '    if (bulkInputActive) {\n      setState(() {});\n      return;\n    }\n',
+        'wayland gate',
+    )
 
 p.write_text(s)
 print('patched')
