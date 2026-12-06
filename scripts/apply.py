@@ -585,7 +585,7 @@ if '/*multi_session_providers*/' not in s:
         ChangeNotifierProvider.value(value: _ffi.canvasModel),
         ChangeNotifierProvider.value(value: _ffi.recordingModel),
       ],
-      child: NonBlockingSessionOverlay(
+      child: BlockableOverlay(
         state: _blockableOverlayState,
         underlying: WillPopScope(
           onWillPop: () async {
@@ -612,38 +612,6 @@ if '/*multi_session_providers*/' not in s:
     );
   }""",
         'remote_page.dart MultiProvider + BlockableOverlay close',
-    )
-
-# Unwrap the redundant inner Overlay(initialEntries: ...) inside Scaffold.body so that
-# setState() updates (like _showEdit soft-keyboard TextField, _showGestureHelp -> KeyHelpTools,
-# and touchMode toggles -> FloatingMouse / FloatingMouseWidgets) propagate immediately!
-if '/*multi_session_direct_body*/' not in s:
-    s = patch_once(
-        s,
-        """          body: Obx(
-            () => getRawPointerAndKeyBody(Overlay(
-              initialEntries: [
-                OverlayEntry(builder: (context) {
-                  return Container(""",
-        """          body: Obx(
-            /*multi_session_direct_body*/
-            () => getRawPointerAndKeyBody(Builder(
-              builder: (context) {
-                  return Container(""",
-        'remote_page.dart direct body open',
-    )
-    s = patch_once(
-        s,
-        """                  );
-                })
-              ],
-            )),
-          )),""",
-        """                  );
-              },
-            )),
-          )),""",
-        'remote_page.dart direct body close',
     )
 
 # Since BlockableOverlay now wraps the whole page permanently (matching Desktop RemotePage),
@@ -870,10 +838,10 @@ if 'BulkInputButton(' not in s:
 if '/*multi_session_connecting_capsule*/' not in s:
     s = patch_once(
         s,
-        """      child: NonBlockingSessionOverlay(
+        """      child: BlockableOverlay(
         state: _blockableOverlayState,
         underlying: WillPopScope(""",
-        """      child: NonBlockingSessionOverlay(
+        """      child: BlockableOverlay(
         state: _blockableOverlayState,
         upperLayer: [
           /*multi_session_connecting_capsule*/

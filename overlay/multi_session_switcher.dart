@@ -5,14 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
-import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/pages/remote_page.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
-import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
 
 import 'bulk_input.dart';
@@ -500,52 +498,6 @@ class _MinimizedSessionsBanner extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-/// Session-scoped overlay host that keeps `underlying` in the normal Flutter
-/// child tree (so parent `setState` always rebuilds `Scaffold` / `BottomAppBar`
-/// / `FloatingActionButton` / `KeyHelpTools`), while hosting a sibling `Overlay`
-/// keyed by `BlockableOverlayState.key` for session-scoped dialogs, chat window,
-/// and Android navigation actions.
-class NonBlockingSessionOverlay extends StatelessWidget {
-  final BlockableOverlayState state;
-  final Widget underlying;
-  final List<OverlayEntry>? upperLayer;
-
-  const NonBlockingSessionOverlay({
-    Key? key,
-    required this.state,
-    required this.underlying,
-    this.upperLayer,
-  }) : super(key: key);
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        underlying,
-        Overlay(
-          key: state.key,
-          initialEntries: [
-            OverlayEntry(
-              builder: (_) => Obx(
-                () => state.middleBlocked.value
-                    ? Listener(
-                        behavior: HitTestBehavior.translucent,
-                        onPointerDown: (_) {
-                          state.onMiddleBlockedClick?.call();
-                        },
-                        child: const SizedBox.expand(),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-            ),
-            if (upperLayer != null) ...upperLayer!,
-          ],
-        ),
-      ],
     );
   }
 }
