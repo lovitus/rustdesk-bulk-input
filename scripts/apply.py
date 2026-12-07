@@ -1093,4 +1093,11 @@ if 'DesktopFloatingOverlayLayer(' not in ds_remote:
     )
 
 write_utf8(dp, ds_remote)
+
+# ==============================================================================
+# 7. Apply isolated Rust low-latency / CPU / memory performance overlay patches
+# ==============================================================================
+from apply_perf import apply_perf_patches
+
+apply_perf_patches(up)
 print('patched')

@@ -14,7 +14,7 @@ on:
         default: false
   push:
     branches: [main]
-    paths: [overlay/**, scripts/**, PATCH_REV, .github/workflows/build.yml]
+    paths: [overlay/**, scripts/**, tests/**, PATCH_REV, .github/workflows/build.yml]
 
 permissions:
   contents: write
@@ -90,7 +90,7 @@ jobs:
             echo bridge_flutter=$bf; echo bridge_flutter_344=$bf344
             echo ndk=$ndk; echo cargo_ndk=$cn; echo vcpkg=$vc; echo frb=$frb; echo expand=$ex; } >> $GITHUB_OUTPUT
 
-  # Fast gate: patch applies cleanly (idempotent) + pure-Dart unit tests.
+  # Fast gate: patch applies cleanly (idempotent) + pure-Dart & Rust perf_ext unit tests.
   test:
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
@@ -102,9 +102,18 @@ jobs:
         with:
           repository: rustdesk/rustdesk
           ref: ${{ needs.prepare.outputs.sha }}
+          submodules: recursive
           path: up
       - name: Apply patch (fails on upstream anchor drift)
         run: python3 patch/scripts/apply.py up && python3 patch/scripts/apply.py up
+      - name: Rust perf_ext unit tests
+        run: |
+          rustc --edition 2021 --crate-name base --crate-type lib patch/tests/perf_ext/mock_base.rs -o /tmp/libbase.rlib
+          rustc --edition 2021 --crate-name hbb_common --crate-type lib patch/tests/perf_ext/mock_hbb_common.rs -o /tmp/libhbb_common.rlib
+          rustc --edition 2021 --test --extern base=/tmp/libbase.rlib --extern hbb_common=/tmp/libhbb_common.rlib patch/tests/perf_ext/standalone_tests.rs -o /tmp/perf_tests
+          /tmp/perf_tests
+          rustc --edition 2018 --test patch/tests/perf_ext/net_test.rs -o /tmp/perf_net_tests
+          /tmp/perf_net_tests
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ needs.prepare.outputs.flutter }}
@@ -560,7 +569,7 @@ jobs:
           T=${{ needs.prepare.outputs.tag }}
           gh release delete "$T" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
           cat > release_notes.md <<EOF
-          Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input & floating session switcher patch ($(date +%F)).
+          Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input, floating session switcher & low-latency perf overlay ($(date +%F)).
 
           - **Android (arm64)**: Signed APK (\`com.carriez.flutter_hbb.bulk\`, coexists with official app).
           - **Windows (x64)**: Unsigned portable \`.exe\` and \`.zip\` (click *More info -> Run anyway* on SmartScreen).
@@ -568,5 +577,5 @@ jobs:
           EOF
           sed -i 's/^          //' release_notes.md
           gh release create "$T" out/* -R "$GITHUB_REPOSITORY" \
-            --title "RustDesk ${{ needs.prepare.outputs.ref }} + bulk input & multi-session (Android / Windows x64 / macOS arm64)" \
+            --title "RustDesk ${{ needs.prepare.outputs.ref }} + bulk input, multi-session & low-latency perf (Android / Windows x64 / macOS arm64)" \
             --notes-file release_notes.md
