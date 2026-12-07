@@ -13,5 +13,6 @@ Not a fork. Nightly workflow resolves the latest upstream RustDesk release, read
   - **Idle CPU & Windows latency polish**: Condvar-parks idle `ServiceTmpl` threads (0 wakeups/s when disconnected; 60Hz active cursor polling); Windows active-session `timeBeginPeriod(1)` + EcoQoS disable + DXGI click/key wakeup (restored when idle); disables high-latency software libaom AV1 by default (prefers HW H.265/H.264 or VP9/VP8).
   - **Supervisor-verified idle RSS reaper**: cleanly recycles service-managed `--server` processes after continuous idle >= 10 min and RSS >= 300 MiB (Windows `--service` and macOS `launchd` `KeepAlive`; never exits GUI or portable runs).
   - Runtime escape hatches: `RD_PERF_DISABLE=1`, `RD_PERF_NO_IDLE_PARK=1`, `RD_PERF_NO_COALESCE=1`, `RD_PERF_NO_PRIO=1`, `RD_PERF_NO_POST_SEND_NOTIFY=1`, `RD_PERF_NO_WIN_BOOST=1`, `RD_PERF_NO_REAPER=1`, `RD_ALLOW_SW_AV1=1`, `RD_HOVER_COALESCE_MS`, `RD_NOTSENT_LOWAT`, `RD_IDLE_RSS_MB`, `RD_IDLE_MIN_SECS`.
+  - Rollback & detachment guide: see [`docs/PERF_OVERLAY_ROLLBACK.md`](docs/PERF_OVERLAY_ROLLBACK.md).
 
 Bump `PATCH_REV` after changing the overlay to force a rebuild.
