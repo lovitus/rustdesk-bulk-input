@@ -554,10 +554,14 @@ jobs:
         run: |
           T=${{ needs.prepare.outputs.tag }}
           gh release delete "$T" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
+          cat > release_notes.md <<EOF
+          Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input & floating session switcher patch ($(date +%F)).
+
+          - **Android (arm64)**: Signed APK (\`com.carriez.flutter_hbb.bulk\`, coexists with official app).
+          - **Windows (x64)**: Unsigned portable \`.exe\` and \`.zip\` (click *More info -> Run anyway* on SmartScreen).
+          - **macOS (Apple Silicon arm64)**: Unsigned / ad-hoc signed \`.dmg\`. After dragging \`RustDesk.app\` to Applications, run \`xattr -cr /Applications/RustDesk.app\` once before launching.
+          EOF
+          sed -i 's/^          //' release_notes.md
           gh release create "$T" out/* -R "$GITHUB_REPOSITORY" \
             --title "RustDesk ${{ needs.prepare.outputs.ref }} + bulk input & multi-session (Android / Windows x64 / macOS arm64)" \
-            --notes "Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input & floating session switcher patch ($(date +%F)).
-
-- **Android (arm64)**: Signed APK (\`com.carriez.flutter_hbb.bulk\`, coexists with official app).
-- **Windows (x64)**: Unsigned portable \`.exe\` and \`.zip\` (click *More info -> Run anyway* on SmartScreen).
-- **macOS (Apple Silicon arm64)**: Unsigned / ad-hoc signed \`.dmg\`. After dragging \`RustDesk.app\` to Applications, run \`xattr -cr /Applications/RustDesk.app\` once before launching."
+            --notes-file release_notes.md
