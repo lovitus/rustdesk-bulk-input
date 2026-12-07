@@ -33,8 +33,12 @@ jobs:
       version: ${{ steps.r.outputs.version }}
       skip: ${{ steps.r.outputs.skip }}
       rust: ${{ steps.v.outputs.rust }}
+      mac_rust: ${{ steps.v.outputs.mac_rust }}
+      llvm: ${{ steps.v.outputs.llvm }}
       flutter: ${{ steps.v.outputs.flutter }}
+      flutter_mac_arm: ${{ steps.v.outputs.flutter_mac_arm }}
       bridge_flutter: ${{ steps.v.outputs.bridge_flutter }}
+      bridge_flutter_344: ${{ steps.v.outputs.bridge_flutter_344 }}
       ndk: ${{ steps.v.outputs.ndk }}
       cargo_ndk: ${{ steps.v.outputs.cargo_ndk }}
       vcpkg: ${{ steps.v.outputs.vcpkg }}
@@ -65,18 +69,28 @@ jobs:
           curl -fsSL $B/flutter-build.yml -o fb.yml
           curl -fsSL $B/bridge.yml -o br.yml
           g() { grep -m1 -E "^  $2:" $1 | sed -E 's/^[^"]*"([^"]*)".*/\1/'; }
-          rust=$(g fb.yml RUST_VERSION); flutter=$(g fb.yml ANDROID_FLUTTER_VERSION)
-          ndk=$(g fb.yml NDK_VERSION); cn=$(g fb.yml CARGO_NDK_VERSION); vc=$(g fb.yml VCPKG_COMMIT_ID)
-          frb=$(g br.yml FLUTTER_RUST_BRIDGE_VERSION); ex=$(g br.yml CARGO_EXPAND_VERSION)
+          rust=$(g fb.yml RUST_VERSION)
+          mac_rust=$(g fb.yml MAC_RUST_VERSION)
+          llvm=$(g fb.yml LLVM_VERSION)
+          flutter=$(g fb.yml ANDROID_FLUTTER_VERSION)
+          flutter_mac_arm=$(g fb.yml FLUTTER_MACOS_ARM_VERSION)
+          ndk=$(g fb.yml NDK_VERSION)
+          cn=$(g fb.yml CARGO_NDK_VERSION)
+          vc=$(g fb.yml VCPKG_COMMIT_ID)
+          frb=$(g br.yml FLUTTER_RUST_BRIDGE_VERSION)
+          ex=$(g br.yml CARGO_EXPAND_VERSION)
           bf=$(grep -m1 -E 'flutter-version: "' br.yml | sed -E 's/.*"([^"]+)".*/\1/')
-          for x in "$rust" "$flutter" "$ndk" "$cn" "$vc" "$frb" "$ex" "$bf"; do
+          bf344=$(grep -m1 -E 'flutter-version: "3\.44' br.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          for x in "$rust" "$mac_rust" "$llvm" "$flutter" "$flutter_mac_arm" "$ndk" "$cn" "$vc" "$frb" "$ex" "$bf" "$bf344"; do
             [ -n "$x" ] || { echo "::error::failed to parse upstream toolchain versions"; exit 1; }
           done
-          echo "rust=$rust flutter=$flutter bridge_flutter=$bf ndk=$ndk cargo_ndk=$cn frb=$frb"
-          { echo rust=$rust; echo flutter=$flutter; echo bridge_flutter=$bf; echo ndk=$ndk
-            echo cargo_ndk=$cn; echo vcpkg=$vc; echo frb=$frb; echo expand=$ex; } >> $GITHUB_OUTPUT
+          echo "rust=$rust mac_rust=$mac_rust llvm=$llvm flutter=$flutter flutter_mac_arm=$flutter_mac_arm bridge=$bf bridge344=$bf344"
+          { echo rust=$rust; echo mac_rust=$mac_rust; echo llvm=$llvm
+            echo flutter=$flutter; echo flutter_mac_arm=$flutter_mac_arm
+            echo bridge_flutter=$bf; echo bridge_flutter_344=$bf344
+            echo ndk=$ndk; echo cargo_ndk=$cn; echo vcpkg=$vc; echo frb=$frb; echo expand=$ex; } >> $GITHUB_OUTPUT
 
-  # Fast gate: patch applies cleanly + pure-Dart unit tests.
+  # Fast gate: patch applies cleanly (idempotent) + pure-Dart unit tests.
   test:
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
@@ -104,9 +118,16 @@ jobs:
           printf 'name: t\nenvironment:\n  sdk: ">=3.0.0 <4.0.0"\ndev_dependencies:\n  test: any\n' > pubspec.yaml
           dart pub get && dart test
 
+  # Generates both the 3.24.5 bridge (Android + Windows x64) and the 3.44 bridge (macOS arm64) in parallel.
   bridge:
     needs: [prepare, test]
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - { name: bridge, is344: false }
+          - { name: bridge-flutter-3.44, is344: true }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -121,26 +142,33 @@ jobs:
           toolchain: ${{ needs.prepare.outputs.rust }}
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
-        with: { prefix-key: bridge }
+        with: { prefix-key: "bridge-${{ matrix.job.name }}" }
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: ${{ needs.prepare.outputs.bridge_flutter }}
+          flutter-version: ${{ matrix.job.is344 && needs.prepare.outputs.bridge_flutter_344 || needs.prepare.outputs.bridge_flutter }}
           cache: true
       - name: Generate bridge
         run: |
           cargo install cargo-expand --version ${{ needs.prepare.outputs.expand }} --locked
           cargo install flutter_rust_bridge_codegen --version ${{ needs.prepare.outputs.frb }} --features "uuid" --locked
-          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          if [ "${{ matrix.job.is344 }}" = "true" ]; then
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          else
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          fi
           (cd flutter && flutter pub get)
           ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
       - uses: actions/upload-artifact@v4
         with:
-          name: bridge
+          name: ${{ matrix.job.name }}
           path: |
             src/bridge_generated.rs
             src/bridge_generated.io.rs
             flutter/lib/generated_bridge.dart
             flutter/lib/generated_bridge.freezed.dart
+            flutter/macos/Runner/bridge_generated.h
+            flutter/ios/Runner/bridge_generated.h
 
   android:
     needs: [prepare, bridge]
@@ -231,6 +259,8 @@ jobs:
         run: |
           flutter pub get
           flutter analyze --no-fatal-infos --no-fatal-warnings \
+            lib/desktop/widgets/desktop_floating_controls.dart \
+            lib/desktop/pages/remote_page.dart \
             lib/mobile/widgets/bulk_input.dart \
             lib/mobile/widgets/bulk_input_logic.dart \
             lib/mobile/widgets/multi_session_logic.dart \
@@ -280,12 +310,244 @@ jobs:
           name: apk-${{ matrix.job.arch }}
           path: out/*
 
+  windows:
+    needs: [prepare, bridge]
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+    steps:
+      - name: Export GHA cache env
+        uses: actions/github-script@v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+      - uses: actions/checkout@v4
+        with: { path: patch }
+      - uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.prepare.outputs.sha }}
+          submodules: recursive
+          path: up
+      - uses: actions/download-artifact@v4
+        with: { name: bridge, path: up }
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ needs.prepare.outputs.llvm }}
+      - uses: subosito/flutter-action@v2
+        id: flutter
+        with:
+          channel: "stable"
+          flutter-version: ${{ needs.prepare.outputs.flutter }}
+          architecture: x64
+      - name: Replace engine with RustDesk custom Flutter Windows engine
+        run: |
+          flutter precache --windows
+          $flutterRoot = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          Move-Item -Force windows-x64-release/* "$flutterRoot\bin\cache\artifacts\engine\windows-x64-release\"
+      - name: Patch flutter (upstream dropdown fix)
+        shell: bash
+        run: |
+          cd "$(dirname "$(dirname "$(which flutter)")")"
+          if [ -f "$GITHUB_WORKSPACE/up/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff" ] && [ "${{ needs.prepare.outputs.flutter }}" = "3.24.5" ]; then
+            git apply "$GITHUB_WORKSPACE/up/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          fi
+      - name: Apply bulk-input & desktop floating controls patch
+        shell: bash
+        run: python patch/scripts/apply.py up
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust }}
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: up
+          prefix-key: rd-bulk-windows
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ needs.prepare.outputs.vcpkg }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        working-directory: up
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+      - name: Static analysis of patched Dart
+        working-directory: up/flutter
+        shell: bash
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings \
+            lib/desktop/widgets/desktop_floating_controls.dart \
+            lib/desktop/pages/remote_page.dart \
+            lib/mobile/widgets/bulk_input.dart \
+            lib/mobile/widgets/bulk_input_logic.dart \
+            lib/mobile/widgets/multi_session_logic.dart \
+            lib/mobile/widgets/multi_session_switcher.dart \
+            lib/mobile/pages/remote_page.dart \
+            lib/main.dart \
+            lib/common.dart \
+            lib/common/widgets/dialog.dart \
+            lib/models/model.dart
+      - name: Build RustDesk Windows x64
+        working-directory: up
+        run: |
+          python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          Move-Item -Force ./flutter/build/windows/x64/runner/Release ./rustdesk
+      - name: Verify AOT symbols & package Windows portable zip + exe
+        working-directory: up
+        shell: bash
+        run: |
+          grep -aq "DesktopBulkInputButton" rustdesk/data/app.so
+          grep -aq "DesktopSessionSwitcherCapsule" rustdesk/data/app.so
+          mkdir -p ../out
+          ZIP="../out/rustdesk-bulk-${VERSION}-windows-x86_64-portable.zip"
+          EXE="../out/rustdesk-bulk-${VERSION}-windows-x86_64.exe"
+          powershell -NoProfile -Command "Compress-Archive -Path ./rustdesk/* -DestinationPath '$ZIP' -Force"
+          runner_res=$(find . -name "Runner.res" | head -n1 || true)
+          if [ -n "$runner_res" ]; then
+            cp "$runner_res" ./libs/portable/Runner.res
+          fi
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip install -r requirements.txt
+          python ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          cp ./target/release/rustdesk-portable-packer.exe "$EXE"
+          (cd ../out && sha256sum "$(basename "$ZIP")" > "$(basename "$ZIP").sha256" && sha256sum "$(basename "$EXE")" > "$(basename "$EXE").sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: out/*
+
+  macos:
+    needs: [prepare, bridge]
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+    steps:
+      - name: Export GHA cache env
+        uses: actions/github-script@v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+      - uses: actions/checkout@v4
+        with: { path: patch }
+      - uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.prepare.outputs.sha }}
+          submodules: recursive
+          path: up
+      - name: Install build runtime & NASM 2.16.03
+        run: |
+          brew install llvm create-dmg gnu-sed
+          command -v pkg-config >/dev/null 2>&1 || brew install pkg-config
+          curl -fsSLO https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip -q nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ needs.prepare.outputs.flutter_mac_arm }}
+      - name: Configure Flutter 3.44 for macOS arm64
+        run: |
+          flutter config --no-enable-swift-package-manager
+          cd "$(dirname "$(which flutter)")"
+          sed -i '' 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+      - name: Patch RustDesk sources for Flutter 3.44
+        working-directory: up
+        run: |
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+      - uses: actions/download-artifact@v4
+        with: { name: bridge-flutter-3.44, path: up }
+      - name: Apply bulk-input & desktop floating controls patch
+        run: python3 patch/scripts/apply.py up
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.prepare.outputs.mac_rust }}
+          targets: aarch64-apple-darwin
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: up
+          prefix-key: rd-bulk-macos
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ needs.prepare.outputs.vcpkg }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        working-directory: up
+        run: |
+          $VCPKG_ROOT/vcpkg install --x-install-root="$VCPKG_ROOT/installed"
+      - name: Static analysis of patched Dart (Flutter 3.44)
+        working-directory: up/flutter
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings \
+            lib/desktop/widgets/desktop_floating_controls.dart \
+            lib/desktop/pages/remote_page.dart \
+            lib/mobile/widgets/bulk_input.dart \
+            lib/mobile/widgets/bulk_input_logic.dart \
+            lib/mobile/widgets/multi_session_logic.dart \
+            lib/mobile/widgets/multi_session_switcher.dart \
+            lib/mobile/pages/remote_page.dart \
+            lib/main.dart \
+            lib/common.dart \
+            lib/common/widgets/dialog.dart \
+            lib/models/model.dart
+      - name: Build RustDesk macOS Apple Silicon (arm64)
+        working-directory: up
+        run: |
+          MIN_MACOS_VERSION="12.3"
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          sed -i "s/MACOSX_DEPLOYMENT_TARGET=[0-9]*\.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+          sed -i "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+          sed -i "s/osx_minimum_system_version = \"[0-9]*\.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+          sed -i "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*\.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/g" flutter/macos/Runner.xcodeproj/project.pbxproj
+          export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
+          ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+      - name: Verify AOT symbols & package unsigned DMG (ad-hoc signed)
+        working-directory: up
+        run: |
+          APP="./flutter/build/macos/Build/Products/Release/RustDesk.app"
+          grep -aq "DesktopBulkInputButton" "$APP/Contents/Frameworks/App.framework/App"
+          grep -aq "DesktopSessionSwitcherCapsule" "$APP/Contents/Frameworks/App.framework/App"
+          codesign --force --deep --sign - "$APP"
+          mkdir -p ../out
+          DMG="../out/rustdesk-bulk-${VERSION}-macos-aarch64.dmg"
+          CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
+          sed -i '' 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG" || true
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "$DMG" "$APP"
+          (cd ../out && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-aarch64
+          path: out/*
+
   release:
-    needs: [prepare, android]
+    needs: [prepare, android, windows, macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
-        with: { pattern: apk-*, merge-multiple: true, path: out }
+        with: { pattern: "apk-*", merge-multiple: true, path: out }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "windows-*", merge-multiple: true, path: out }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "macos-*", merge-multiple: true, path: out }
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -293,5 +555,9 @@ jobs:
           T=${{ needs.prepare.outputs.tag }}
           gh release delete "$T" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
           gh release create "$T" out/* -R "$GITHUB_REPOSITORY" \
-            --title "RustDesk ${{ needs.prepare.outputs.ref }} + bulk input & multi-session" \
-            --notes "Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input & multi-session switcher patch rev $(date +%F). Package id com.carriez.flutter_hbb.bulk (coexists with official app). Signed with this project's key."
+            --title "RustDesk ${{ needs.prepare.outputs.ref }} + bulk input & multi-session (Android / Windows x64 / macOS arm64)" \
+            --notes "Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input & floating session switcher patch ($(date +%F)).
+
+- **Android (arm64)**: Signed APK (\`com.carriez.flutter_hbb.bulk\`, coexists with official app).
+- **Windows (x64)**: Unsigned portable \`.exe\` and \`.zip\` (click *More info -> Run anyway* on SmartScreen).
+- **macOS (Apple Silicon arm64)**: Unsigned / ad-hoc signed \`.dmg\`. After dragging \`RustDesk.app\` to Applications, run \`xattr -cr /Applications/RustDesk.app\` once before launching."

@@ -17,7 +17,19 @@ for f in (
 ):
     shutil.copy(here / f, w / f)
 
-ffi_rs = (up / 'src/flutter_ffi.rs').read_text()
+dw = up / 'flutter/lib/desktop/widgets'
+shutil.copy(here / 'desktop_floating_controls.dart', dw / 'desktop_floating_controls.dart')
+
+
+def read_utf8(path: pathlib.Path) -> str:
+    return path.read_text(encoding='utf-8').replace('\r\n', '\n')
+
+
+def write_utf8(path: pathlib.Path, text: str) -> None:
+    path.write_text(text, encoding='utf-8', newline='\n')
+
+
+ffi_rs = read_utf8(up / 'src/flutter_ffi.rs')
 for fn in ('pub fn session_input_string', 'pub fn session_input_key', 'pub fn set_cur_session_id'):
     if fn not in ffi_rs:
         sys.exit('ANCHOR DRIFT: missing ' + fn)
@@ -53,7 +65,7 @@ def replace_range_anchored(
 # 1. Patch flutter/lib/main.dart (wrap HomePage in MobileMultiSessionShell)
 # ==============================================================================
 main_path = up / 'flutter/lib/main.dart'
-ms = main_path.read_text()
+ms = read_utf8(main_path)
 
 MAIN_IMP = "import 'mobile/widgets/multi_session_switcher.dart';\n"
 if MAIN_IMP not in ms:
@@ -70,14 +82,14 @@ ms = patch_once(
     "                  ? WebHomePage()\n                  : MobileMultiSessionShell(home: HomePage()),",
     'main.dart MobileMultiSessionShell',
 )
-main_path.write_text(ms)
+write_utf8(main_path, ms)
 
 
 # ==============================================================================
 # 2. Patch flutter/lib/common.dart (connect, closeConnection, BackButton, Wakelock, msgBox)
 # ==============================================================================
 common_path = up / 'flutter/lib/common.dart'
-cs = common_path.read_text()
+cs = read_utf8(common_path)
 
 COMMON_IMP = "import 'mobile/widgets/multi_session_switcher.dart';\n"
 if COMMON_IMP not in cs:
@@ -220,14 +232,14 @@ cs = patch_once(
     }""",
     'common.dart WakelockManager.disable',
 )
-common_path.write_text(cs)
+write_utf8(common_path, cs)
 
 
 # ==============================================================================
 # 3. Patch flutter/lib/common/widgets/dialog.dart (pass sessionId to closeConnection)
 # ==============================================================================
 dlg_path = up / 'flutter/lib/common/widgets/dialog.dart'
-ds = dlg_path.read_text()
+ds = read_utf8(dlg_path)
 
 ds = patch_once(
     ds,
@@ -356,14 +368,14 @@ ds = patch_once(
     }""",
     'dialog.dart enter2FaDialog',
 )
-dlg_path.write_text(ds)
+write_utf8(dlg_path, ds)
 
 
 # ==============================================================================
 # 4. Patch flutter/lib/models/model.dart (pass sessionId in FfiModel dialogs)
 # ==============================================================================
 model_path = up / 'flutter/lib/models/model.dart'
-mds = model_path.read_text()
+mds = read_utf8(model_path)
 
 mds = replace_range_anchored(
     mds,
@@ -377,14 +389,14 @@ mds = replace_range_anchored(
     ),
     'model.dart FfiModel closeConnection sessionId',
 )
-model_path.write_text(mds)
+write_utf8(model_path, mds)
 
 
 # ==============================================================================
 # 5. Patch flutter/lib/mobile/pages/remote_page.dart (per-session FFI + capsule + bulk)
 # ==============================================================================
 p = up / 'flutter/lib/mobile/pages/remote_page.dart'
-s = p.read_text()
+s = read_utf8(p)
 
 for imp in (
     "import 'package:flutter_hbb/mobile/widgets/bulk_input.dart';\n",
@@ -973,5 +985,80 @@ if gate + '    if (bulkInputActive) {' not in s:
         'wayland gate',
     )
 
-p.write_text(s)
+write_utf8(p, s)
+
+# ==============================================================================
+# 6. Patch flutter/lib/desktop/pages/remote_page.dart (Windows / macOS floating
+#    BulkInputButton + SessionSwitcherCapsule)
+# ==============================================================================
+dp = up / 'flutter/lib/desktop/pages/remote_page.dart'
+ds_remote = read_utf8(dp)
+
+DESKTOP_IMP = "import '../widgets/desktop_floating_controls.dart';\n"
+if DESKTOP_IMP not in ds_remote:
+    ds_remote = patch_once(
+        ds_remote,
+        "import '../widgets/tabbar_widget.dart';\n",
+        "import '../widgets/tabbar_widget.dart';\n" + DESKTOP_IMP,
+        'desktop remote_page.dart desktop_floating_controls import',
+    )
+
+if 'void _beginBulkLocalInput()' not in ds_remote:
+    ds_remote = patch_once(
+        ds_remote,
+        """  Widget emptyOverlay() => BlockableOverlay(""",
+        """  void _beginBulkLocalInput() {
+    _blockableOverlayState.setMiddleBlocked(true);
+    if (_rawKeyFocusNode.hasFocus) {
+      _rawKeyFocusNode.unfocus();
+    }
+    if (isMacOS) {
+      _syncMacOSKeyboardGrab();
+    } else {
+      _ffi.inputModel.enterOrLeave(false);
+    }
+  }
+
+  void _endBulkLocalInput() {
+    _blockableOverlayState.setMiddleBlocked(false);
+    if (!mounted) return;
+    if (isMacOS) {
+      _macOSLocalFocusLost = false;
+      _syncMacOSKeyboardGrab(reassert: true);
+    } else if (isWindows) {
+      if (!_isWindowBlur && _windowsCanFocusRemoteInput) {
+        _rawKeyFocusNode.requestFocus();
+      }
+    } else {
+      _rawKeyFocusNode.requestFocus();
+      _ffi.inputModel.enterOrLeave(true);
+    }
+  }
+
+  Widget emptyOverlay() => BlockableOverlay(""",
+        'desktop remote_page.dart _beginBulkLocalInput/_endBulkLocalInput',
+    )
+
+if 'DesktopFloatingOverlayLayer(' not in ds_remote:
+    ds_remote = patch_once(
+        ds_remote,
+        """              _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
+            ],
+          ),""",
+        """              _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
+              Obx(() => _ffi.inputModel.relativeMouseMode.value
+                  ? const Offstage()
+                  : DesktopFloatingOverlayLayer(
+                      id: widget.id,
+                      ffi: _ffi,
+                      tabController: widget.tabController,
+                      onBeginLocalInput: _beginBulkLocalInput,
+                      onEndLocalInput: _endBulkLocalInput,
+                    )),
+            ],
+          ),""",
+        'desktop remote_page.dart mount DesktopFloatingOverlayLayer',
+    )
+
+write_utf8(dp, ds_remote)
 print('patched')
