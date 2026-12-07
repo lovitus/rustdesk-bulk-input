@@ -680,19 +680,25 @@ s = patch_once(
     'remote_page.dart showOptions call',
 )
 
-s = patch_once(
-    s,
-    """              return KeyHelpTools(
-                  keyboardIsVisible: keyboardVisibilityController.isVisible &&
-                      (_showEdit || chatKeyboardRequested),
-                  showGestureHelp: _showGestureHelp);""",
-    """              return KeyHelpTools(
-                  ffi: _ffi,
-                  keyboardIsVisible: keyboardVisibilityController.isVisible &&
-                      (_showEdit || chatKeyboardRequested),
-                  showGestureHelp: _showGestureHelp);""",
-    'remote_page.dart KeyHelpTools call',
-)
+if 'ffi: _ffi,\n' not in s:
+    kh_re = re.compile(
+        r'(^[ \t]*return KeyHelpTools\(\n)([ \t]*)(keyboardIsVisible: keyboardVisibilityController\.isVisible &&\n'
+        r'[ \t]*\(_showEdit \|\| chatKeyboardRequested\),\n'
+        r'[ \t]*showGestureHelp: _showGestureHelp\);)',
+        re.M,
+    )
+    m_kh = kh_re.search(s)
+    if not m_kh:
+        sys.exit('ANCHOR DRIFT: remote_page.dart KeyHelpTools call')
+    s = (
+        s[: m_kh.start()]
+        + m_kh.group(1)
+        + m_kh.group(2)
+        + 'ffi: _ffi,\n'
+        + m_kh.group(2)
+        + m_kh.group(3)
+        + s[m_kh.end() :]
+    )
 
 # Replace remaining gFFI -> _ffi inside _RemotePageState
 def _rewrite_remote_page_state(seg: str) -> str:
@@ -826,9 +832,17 @@ s = patch_once(
 # leak into remote mouse input, (2) they always sit above FloatingWheel /
 # FloatingMouse, and (3) viewportSize reflects the exact body height minus bars.
 if '/*multi_session_floating_layer*/' not in s:
-    s = patch_once(
-        s,
-        """                              return Container(
+    body_154 = """                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: withKeyHelpTools(
+                                    inputModel.isPhysicalMouse.value
+                                        ? getBodyForMobile()
+                                        : RawTouchGestureDetectorRegion(
+                                            child: getBodyForMobile(),
+                                            ffi: _ffi,
+                                          )),
+                              );"""
+    body_153 = """                              return Container(
                                 color: MyTheme.canvasColor,
                                 child: inputModel.isPhysicalMouse.value
                                     ? getBodyForMobile()
@@ -836,43 +850,61 @@ if '/*multi_session_floating_layer*/' not in s:
                                         child: getBodyForMobile(),
                                         ffi: _ffi,
                                       ),
-                              );""",
-        """                              return Container(
-                                color: MyTheme.canvasColor,
-                                child: LayoutBuilder(
-                                  /*multi_session_floating_layer*/
-                                  builder: (layerCtx, constraints) {
-                                    final vpSize = constraints.biggest;
-                                    return Stack(
-                                      fit: StackFit.expand,
-                                      children: [
-                                        inputModel.isPhysicalMouse.value
+                              );"""
+    if body_154 in s:
+        target_old = body_154
+        inner_child = """withKeyHelpTools(
+                                            inputModel.isPhysicalMouse.value
+                                                ? getBodyForMobile()
+                                                : RawTouchGestureDetectorRegion(
+                                                    child: getBodyForMobile(),
+                                                    ffi: _ffi,
+                                                  ))"""
+    elif body_153 in s:
+        target_old = body_153
+        inner_child = """inputModel.isPhysicalMouse.value
                                             ? getBodyForMobile()
                                             : RawTouchGestureDetectorRegion(
                                                 child: getBodyForMobile(),
                                                 ffi: _ffi,
-                                              ),
+                                              )"""
+    else:
+        sys.exit('ANCHOR DRIFT: remote_page.dart floating layer body')
+
+    s = patch_once(
+        s,
+        target_old,
+        f"""                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: LayoutBuilder(
+                                  /*multi_session_floating_layer*/
+                                  builder: (layerCtx, constraints) {{
+                                    final vpSize = constraints.biggest;
+                                    return Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        {inner_child},
                                         BulkInputButton(
                                           ffi: _ffi,
                                           viewportSize: vpSize,
-                                          onAcquireKeyboard: () {
+                                          onAcquireKeyboard: () {{
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
-                                          },
+                                          }},
                                         ),
                                         SessionSwitcherCapsule(
                                           ffi: _ffi,
                                           viewportSize: vpSize,
-                                          onAcquireKeyboard: () {
+                                          onAcquireKeyboard: () {{
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
-                                          },
+                                          }},
                                         ),
                                       ],
                                     );
-                                  },
+                                  }},
                                 ),
                               );""",
         'remote_page.dart floating layer above RawTouchGestureDetectorRegion',
