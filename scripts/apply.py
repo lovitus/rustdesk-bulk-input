@@ -808,36 +808,63 @@ s = patch_once(
     'remote_page.dart sendPrompt',
 )
 
-# 5c. Inject floating BulkInputButton + SessionSwitcherCapsule at the top of
-# getBodyForMobile()'s Stack (after FloatingMouse / FloatingMouseWidgets) so
-# they are never covered or trapped underneath the up/down scroll wheel!
-if 'BulkInputButton(' not in s:
-    i = s.find('Widget getBodyForMobile()')
-    if i < 0:
-        sys.exit('ANCHOR DRIFT: getBodyForMobile')
-    m = re.compile(r'^([ \t]*)return paints;', re.M).search(s, i)
-    if not m:
-        sys.exit('ANCHOR DRIFT: getBodyForMobile return paints')
-    ind = m.group(1)
-    ins = (
-        f"{ind}if (_ffi.ffiModel.keyboard) {{\n"
-        f"{ind}  paints.add(BulkInputButton(\n"
-        f"{ind}    ffi: _ffi,\n"
-        f"{ind}    onAcquireKeyboard: () {{\n"
-        f"{ind}      _timer?.cancel();\n"
-        f"{ind}      _iosKeyboardWorkaroundTimer?.cancel();\n"
-        f"{ind}    }},\n"
-        f"{ind}  ));\n"
-        f"{ind}}}\n"
-        f"{ind}paints.add(SessionSwitcherCapsule(\n"
-        f"{ind}  ffi: _ffi,\n"
-        f"{ind}  onAcquireKeyboard: () {{\n"
-        f"{ind}    _timer?.cancel();\n"
-        f"{ind}    _iosKeyboardWorkaroundTimer?.cancel();\n"
-        f"{ind}  }},\n"
-        f"{ind}));\n"
+# 5c. Mount BulkInputButton + SessionSwitcherCapsule as top-layer siblings ABOVE
+# RawTouchGestureDetectorRegion inside LayoutBuilder + Stack(fit: StackFit.expand)
+# so: (1) touch/drag events NEVER compete with CustomTouchGestureRecognizer or
+# leak into remote mouse input, (2) they always sit above FloatingWheel /
+# FloatingMouse, and (3) viewportSize reflects the exact body height minus bars.
+if '/*multi_session_floating_layer*/' not in s:
+    s = patch_once(
+        s,
+        """                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: inputModel.isPhysicalMouse.value
+                                    ? getBodyForMobile()
+                                    : RawTouchGestureDetectorRegion(
+                                        child: getBodyForMobile(),
+                                        ffi: _ffi,
+                                      ),
+                              );""",
+        """                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: LayoutBuilder(
+                                  /*multi_session_floating_layer*/
+                                  builder: (layerCtx, constraints) {
+                                    final vpSize = constraints.biggest;
+                                    return Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        inputModel.isPhysicalMouse.value
+                                            ? getBodyForMobile()
+                                            : RawTouchGestureDetectorRegion(
+                                                child: getBodyForMobile(),
+                                                ffi: _ffi,
+                                              ),
+                                        BulkInputButton(
+                                          ffi: _ffi,
+                                          viewportSize: vpSize,
+                                          onAcquireKeyboard: () {
+                                            _timer?.cancel();
+                                            _iosKeyboardWorkaroundTimer
+                                                ?.cancel();
+                                          },
+                                        ),
+                                        SessionSwitcherCapsule(
+                                          ffi: _ffi,
+                                          viewportSize: vpSize,
+                                          onAcquireKeyboard: () {
+                                            _timer?.cancel();
+                                            _iosKeyboardWorkaroundTimer
+                                                ?.cancel();
+                                          },
+                                        ),
+                                      ],
+                                    );
+                                  },
+                                ),
+                              );""",
+        'remote_page.dart floating layer above RawTouchGestureDetectorRegion',
     )
-    s = s[: m.start()] + ins + s[m.start() :]
 
 # Expose Switch / Home action chips in BlockableOverlay's upperLayer while waiting for
 # connection / password / 2FA so the user can always switch back to other live sessions

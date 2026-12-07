@@ -16,10 +16,12 @@ bool bulkInputActive = false;
 /// channel (KeyEvent.seq) and never touches the system clipboard.
 class BulkInputButton extends StatefulWidget {
   final FFI ffi;
+  final Size? viewportSize;
   final VoidCallback onAcquireKeyboard;
   const BulkInputButton({
     Key? key,
     required this.ffi,
+    this.viewportSize,
     required this.onAcquireKeyboard,
   }) : super(key: key);
   @override
@@ -27,63 +29,149 @@ class BulkInputButton extends StatefulWidget {
 }
 
 class _BulkInputButtonState extends State<BulkInputButton> {
+  static const double _btnSize = 44.0;
+  static const double _edgeMargin = 4.0;
+  static const double _dragSlop = 6.0;
   static final ValueNotifier<Offset?> _sharedPos = ValueNotifier<Offset?>(null);
   static String _draft = '';
   static BulkNewlineMode _mode = BulkNewlineMode.shiftEnter;
   final Set<SessionID> _sendingSessions = <SessionID>{};
   static final Set<SessionID> _globalSending = <SessionID>{};
 
+  int? _activePointer;
+  Offset? _downGlobal;
+  Offset? _lastGlobal;
+  bool _dragging = false;
+  bool _pressed = false;
+
   @override
   void initState() {
     super.initState();
-    _sharedPos.addListener(_onSharedPosChanged);
+    _sharedPos.addListener(_rebuild);
+    widget.ffi.ffiModel.addListener(_rebuild);
+  }
+
+  @override
+  void didUpdateWidget(BulkInputButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.ffi.ffiModel, widget.ffi.ffiModel)) {
+      oldWidget.ffi.ffiModel.removeListener(_rebuild);
+      widget.ffi.ffiModel.addListener(_rebuild);
+    }
   }
 
   @override
   void dispose() {
-    _sharedPos.removeListener(_onSharedPosChanged);
+    _sharedPos.removeListener(_rebuild);
+    widget.ffi.ffiModel.removeListener(_rebuild);
     super.dispose();
   }
 
-  void _onSharedPosChanged() {
+  void _rebuild() {
     if (mounted) setState(() {});
+  }
+
+  void _applyDelta(Offset delta, double maxX, double maxY, Offset defaultPos) {
+    final raw = _sharedPos.value ?? defaultPos;
+    final baseX = raw.dx.clamp(_edgeMargin, maxX);
+    final baseY = raw.dy.clamp(_edgeMargin, maxY);
+    _sharedPos.value = Offset(
+      (baseX + delta.dx).clamp(_edgeMargin, maxX),
+      (baseY + delta.dy).clamp(_edgeMargin, maxY),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.of(context).size;
-    final maxX = (size.width - 48.0).clamp(0.0, double.infinity);
-    final maxY = (size.height - 104.0).clamp(0.0, double.infinity);
-    // Keep initial default clear of top-right SessionSwitcherCapsule (y=10..48)
-    // and right-center FloatingWheel (y>=114 in landscape, y>=339 in portrait),
-    // with a fixed Y so transient viewport height changes never jitter it.
+    if (!widget.ffi.ffiModel.keyboard) {
+      return const Positioned(left: 0, top: 0, child: SizedBox.shrink());
+    }
+    final size = widget.viewportSize ?? MediaQuery.of(context).size;
+    final maxX =
+        (size.width - _btnSize - _edgeMargin).clamp(_edgeMargin, double.infinity);
+    final maxY =
+        (size.height - _btnSize - _edgeMargin).clamp(_edgeMargin, double.infinity);
+    // Fixed initial Y keeps the button clear of both the top-right switcher
+    // capsule and the right-center scroll wheel without viewport-height jitter.
     final defaultPos = Offset(
-      (size.width - 60.0).clamp(0.0, maxX),
-      60.0.clamp(0.0, maxY),
+      (size.width - _btnSize - 10.0).clamp(_edgeMargin, maxX),
+      56.0.clamp(_edgeMargin, maxY),
     );
     final raw = _sharedPos.value ?? defaultPos;
     final p = Offset(
-      raw.dx.clamp(0.0, maxX),
-      raw.dy.clamp(0.0, maxY),
+      raw.dx.clamp(_edgeMargin, maxX),
+      raw.dy.clamp(_edgeMargin, maxY),
     );
+    final active = _pressed || _dragging;
+
     return Positioned(
       left: p.dx,
       top: p.dy,
-      child: GestureDetector(
+      child: Listener(
         behavior: HitTestBehavior.opaque,
-        onPanUpdate: (d) {
-          _sharedPos.value = Offset(
-            (p.dx + d.delta.dx).clamp(0.0, maxX),
-            (p.dy + d.delta.dy).clamp(0.0, maxY),
-          );
+        onPointerDown: (e) {
+          if (_activePointer != null) return;
+          _activePointer = e.pointer;
+          _downGlobal = e.position;
+          _lastGlobal = e.position;
+          _dragging = false;
+          setState(() => _pressed = true);
         },
-        child: Material(
-          color: Colors.black54,
-          shape: const CircleBorder(),
-          child: IconButton(
-            icon: const Icon(Icons.edit_note, color: Colors.white),
-            tooltip: 'Bulk input',
-            onPressed: _open,
+        onPointerMove: (e) {
+          if (e.pointer != _activePointer) return;
+          if (!_dragging) {
+            if ((e.position - _downGlobal!).distance < _dragSlop) return;
+            _dragging = true;
+            _applyDelta(e.position - _downGlobal!, maxX, maxY, defaultPos);
+            _lastGlobal = e.position;
+          } else {
+            _applyDelta(e.position - _lastGlobal!, maxX, maxY, defaultPos);
+            _lastGlobal = e.position;
+          }
+        },
+        onPointerUp: (e) {
+          if (e.pointer != _activePointer) return;
+          final wasDragging = _dragging;
+          _activePointer = null;
+          _downGlobal = null;
+          _lastGlobal = null;
+          _dragging = false;
+          if (_pressed) setState(() => _pressed = false);
+          if (!wasDragging) _open();
+        },
+        onPointerCancel: (e) {
+          if (e.pointer != _activePointer) return;
+          _activePointer = null;
+          _downGlobal = null;
+          _lastGlobal = null;
+          _dragging = false;
+          if (_pressed) setState(() => _pressed = false);
+        },
+        child: Tooltip(
+          message: 'Bulk input',
+          child: SizedBox(
+            width: _btnSize,
+            height: _btnSize,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.black.withOpacity(active ? 0.52 : 0.26),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: Colors.white.withOpacity(active ? 0.45 : 0.24),
+                  width: 0.75,
+                ),
+              ),
+              child: Center(
+                child: Icon(
+                  Icons.edit_note,
+                  size: 22,
+                  color: Colors.white.withOpacity(active ? 0.96 : 0.78),
+                  shadows: const [
+                    Shadow(color: Colors.black54, blurRadius: 2),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),

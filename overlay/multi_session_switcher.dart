@@ -584,11 +584,13 @@ class _SessionBlockableOverlayState extends State<SessionBlockableOverlay> {
 /// - Tapping the capsule to open the full Session Switcher & Quick Connect sheet (Recent / Favorites / Address Book / Direct ID / Minimize to Home)
 class SessionSwitcherCapsule extends StatefulWidget {
   final FFI ffi;
+  final Size? viewportSize;
   final VoidCallback onAcquireKeyboard;
 
   const SessionSwitcherCapsule({
     Key? key,
     required this.ffi,
+    this.viewportSize,
     required this.onAcquireKeyboard,
   }) : super(key: key);
 
@@ -597,8 +599,17 @@ class SessionSwitcherCapsule extends StatefulWidget {
 }
 
 class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
+  static const double _edgeMargin = 4.0;
+  static const double _dragSlop = 6.0;
+  static const double _edgeZoneW = 50.0;
   static final ValueNotifier<Offset?> _sharedPos = ValueNotifier<Offset?>(null);
   final MobileSessionManager _mgr = MobileSessionManager.instance;
+
+  int? _activePointer;
+  Offset? _downGlobal;
+  Offset? _lastGlobal;
+  bool _dragging = false;
+  int _pressedZone = 0; // 0: none, -1: prev, 1: center/sheet, 2: next
 
   @override
   void initState() {
@@ -618,9 +629,19 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
     if (mounted) setState(() {});
   }
 
+  void _applyDelta(Offset delta, double maxX, double maxY, Offset defaultPos) {
+    final raw = _sharedPos.value ?? defaultPos;
+    final baseX = raw.dx.clamp(_edgeMargin, maxX);
+    final baseY = raw.dy.clamp(_edgeMargin, maxY);
+    _sharedPos.value = Offset(
+      (baseX + delta.dx).clamp(_edgeMargin, maxX),
+      (baseY + delta.dy).clamp(_edgeMargin, maxY),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.of(context).size;
+    final size = widget.viewportSize ?? MediaQuery.of(context).size;
     final count = _mgr.count;
     final idx = _mgr.activeIndex;
     final cur = _mgr.activeSession;
@@ -629,34 +650,93 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
     final capsuleH = hasMulti ? 38.0 : 36.0;
     final radius = capsuleH / 2;
 
-    final maxX = (size.width - capsuleW - 4.0).clamp(4.0, double.infinity);
-    final maxY = (size.height - capsuleH - 64.0).clamp(4.0, double.infinity);
-    final defaultPos = Offset((size.width - capsuleW - 10.0).clamp(4.0, maxX), 10.0);
+    final maxX =
+        (size.width - capsuleW - _edgeMargin).clamp(_edgeMargin, double.infinity);
+    final maxY =
+        (size.height - capsuleH - _edgeMargin).clamp(_edgeMargin, double.infinity);
+    final defaultPos =
+        Offset((size.width - capsuleW - 10.0).clamp(_edgeMargin, maxX), 8.0);
     final rawPos = _sharedPos.value ?? defaultPos;
     final p = Offset(
-      rawPos.dx.clamp(4.0, maxX),
-      rawPos.dy.clamp(4.0, maxY),
+      rawPos.dx.clamp(_edgeMargin, maxX),
+      rawPos.dy.clamp(_edgeMargin, maxY),
     );
 
     final label = cur?.resolveLabel() ?? widget.ffi.id;
+    final active = _pressedZone != 0 || _dragging;
+    final iconAlpha = active ? 0.95 : 0.74;
+    final textAlpha = active ? 0.95 : 0.78;
+    const textShadow = [Shadow(color: Colors.black54, blurRadius: 2)];
 
     return Positioned(
       left: p.dx,
       top: p.dy,
-      child: GestureDetector(
+      child: Listener(
         behavior: HitTestBehavior.opaque,
-        onPanUpdate: (d) {
-          _sharedPos.value = Offset(
-            (p.dx + d.delta.dx).clamp(4.0, maxX),
-            (p.dy + d.delta.dy).clamp(4.0, maxY),
-          );
+        onPointerDown: (e) {
+          if (_activePointer != null) return;
+          _activePointer = e.pointer;
+          _downGlobal = e.position;
+          _lastGlobal = e.position;
+          _dragging = false;
+          final dx = e.localPosition.dx;
+          final zone = !hasMulti
+              ? 1
+              : (dx < _edgeZoneW
+                  ? -1
+                  : (dx >= capsuleW - _edgeZoneW ? 2 : 1));
+          setState(() => _pressedZone = zone);
+        },
+        onPointerMove: (e) {
+          if (e.pointer != _activePointer) return;
+          if (!_dragging) {
+            if ((e.position - _downGlobal!).distance < _dragSlop) return;
+            _dragging = true;
+            _applyDelta(e.position - _downGlobal!, maxX, maxY, defaultPos);
+            _lastGlobal = e.position;
+          } else {
+            _applyDelta(e.position - _lastGlobal!, maxX, maxY, defaultPos);
+            _lastGlobal = e.position;
+          }
+        },
+        onPointerUp: (e) {
+          if (e.pointer != _activePointer) return;
+          final wasDragging = _dragging;
+          final zone = _pressedZone;
+          _activePointer = null;
+          _downGlobal = null;
+          _lastGlobal = null;
+          _dragging = false;
+          if (_pressedZone != 0) setState(() => _pressedZone = 0);
+          if (!wasDragging) {
+            if (!hasMulti) {
+              _openSwitcherSheet(context, focusNew: true);
+            } else if (zone == -1) {
+              _mgr.cycle(-1);
+            } else if (zone == 2) {
+              _mgr.cycle(1);
+            } else {
+              _openSwitcherSheet(context);
+            }
+          }
+        },
+        onPointerCancel: (e) {
+          if (e.pointer != _activePointer) return;
+          _activePointer = null;
+          _downGlobal = null;
+          _lastGlobal = null;
+          _dragging = false;
+          if (_pressedZone != 0) setState(() => _pressedZone = 0);
         },
         child: Material(
-          color: Colors.black.withOpacity(0.70),
-          elevation: 4,
+          color: Colors.black.withOpacity(active ? 0.52 : 0.26),
+          elevation: 0,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(radius),
-            side: BorderSide(color: Colors.white.withOpacity(0.15), width: 0.75),
+            side: BorderSide(
+              color: Colors.white.withOpacity(active ? 0.45 : 0.24),
+              width: 0.75,
+            ),
           ),
           clipBehavior: Clip.antiAlias,
           child: SizedBox(
@@ -676,28 +756,34 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
                           Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const Icon(
+                              Icon(
                                 Icons.layers,
-                                color: Colors.lightBlueAccent,
+                                color: Colors.lightBlueAccent
+                                    .withOpacity(active ? 0.96 : 0.80),
                                 size: 10,
+                                shadows: textShadow,
                               ),
                               const SizedBox(width: 3),
                               Text(
                                 '${idx + 1}/$count',
-                                style: const TextStyle(
-                                  color: Colors.lightBlueAccent,
+                                style: TextStyle(
+                                  color: Colors.lightBlueAccent
+                                      .withOpacity(active ? 0.96 : 0.80),
                                   fontSize: 9.5,
                                   fontWeight: FontWeight.w700,
                                   height: 1.05,
+                                  shadows: textShadow,
                                 ),
                               ),
-                              const Text(
+                              Text(
                                 ' · +',
                                 style: TextStyle(
-                                  color: Colors.white54,
+                                  color: Colors.white
+                                      .withOpacity(active ? 0.80 : 0.55),
                                   fontSize: 9.5,
                                   fontWeight: FontWeight.w600,
                                   height: 1.05,
+                                  shadows: textShadow,
                                 ),
                               ),
                             ],
@@ -708,70 +794,68 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
                           overflow: TextOverflow.ellipsis,
                           textAlign: TextAlign.center,
                           style: TextStyle(
-                            color: Colors.white.withOpacity(0.88),
+                            color: Colors.white.withOpacity(textAlpha),
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
                             height: 1.15,
+                            shadows: textShadow,
                           ),
                         ),
                       ],
                     ),
                   ),
                 ),
-                // Foreground layer: overlaid interactive buttons / wide edge switch zones
-                if (hasMulti)
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _edgeSwitchZone(
-                        icon: Icons.chevron_left,
-                        tooltip: 'Previous session',
-                        isLeft: true,
-                        radius: radius,
-                        onTap: () => _mgr.cycle(-1),
-                      ),
-                      Expanded(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onDoubleTap: _mgr.switchToPreviousUsed,
-                          child: InkWell(
-                            onTap: () => _openSwitcherSheet(context),
-                            child: const SizedBox.expand(),
+                // Foreground layer: overlaid interactive icons / wide 50px edge zones
+                IgnorePointer(
+                  child: hasMulti
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _edgeSwitchZone(
+                              icon: Icons.chevron_left,
+                              isLeft: true,
+                              pressed: !_dragging && _pressedZone == -1,
+                              iconAlpha: iconAlpha,
+                              shadows: textShadow,
+                            ),
+                            Expanded(
+                              child: ColoredBox(
+                                color: (!_dragging && _pressedZone == 1)
+                                    ? Colors.white.withOpacity(0.14)
+                                    : Colors.transparent,
+                              ),
+                            ),
+                            _edgeSwitchZone(
+                              icon: Icons.chevron_right,
+                              isLeft: false,
+                              pressed: !_dragging && _pressedZone == 2,
+                              iconAlpha: iconAlpha,
+                              shadows: textShadow,
+                            ),
+                          ],
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 7),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Icon(
+                                Icons.devices,
+                                color: Colors.lightBlueAccent
+                                    .withOpacity(active ? 0.96 : 0.78),
+                                size: 14,
+                                shadows: textShadow,
+                              ),
+                              Icon(
+                                Icons.add,
+                                color: Colors.white.withOpacity(iconAlpha),
+                                size: 17,
+                                shadows: textShadow,
+                              ),
+                            ],
                           ),
                         ),
-                      ),
-                      _edgeSwitchZone(
-                        icon: Icons.chevron_right,
-                        tooltip: 'Next session',
-                        isLeft: false,
-                        radius: radius,
-                        onTap: () => _mgr.cycle(1),
-                      ),
-                    ],
-                  )
-                else
-                  InkWell(
-                    borderRadius: BorderRadius.circular(radius),
-                    onTap: () => _openSwitcherSheet(context, focusNew: true),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 7),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Icon(
-                            Icons.devices,
-                            color: Colors.lightBlueAccent.withOpacity(0.9),
-                            size: 14,
-                          ),
-                          Icon(
-                            Icons.add,
-                            color: Colors.white.withOpacity(0.92),
-                            size: 17,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
+                ),
               ],
             ),
           ),
@@ -782,42 +866,27 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
 
   Widget _edgeSwitchZone({
     required IconData icon,
-    required String tooltip,
     required bool isLeft,
-    required double radius,
-    required VoidCallback onTap,
+    required bool pressed,
+    required double iconAlpha,
+    required List<Shadow> shadows,
   }) {
-    final borderRadius = isLeft
-        ? BorderRadius.horizontal(left: Radius.circular(radius))
-        : BorderRadius.horizontal(right: Radius.circular(radius));
     return SizedBox(
-      width: 50,
-      child: Tooltip(
-        message: tooltip,
-        child: InkWell(
-          borderRadius: borderRadius,
-          onTap: onTap,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: isLeft ? Alignment.centerLeft : Alignment.centerRight,
-                end: isLeft ? Alignment.centerRight : Alignment.centerLeft,
-                colors: [
-                  Colors.black.withOpacity(0.42),
-                  Colors.transparent,
-                ],
-              ),
+      width: _edgeZoneW,
+      child: ColoredBox(
+        color: pressed ? Colors.white.withOpacity(0.18) : Colors.transparent,
+        child: Align(
+          alignment: isLeft ? Alignment.centerLeft : Alignment.centerRight,
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: isLeft ? 4 : 0,
+              right: isLeft ? 0 : 4,
             ),
-            child: Align(
-              alignment:
-                  isLeft ? Alignment.centerLeft : Alignment.centerRight,
-              child: Padding(
-                padding: EdgeInsets.only(
-                  left: isLeft ? 4 : 0,
-                  right: isLeft ? 0 : 4,
-                ),
-                child: Icon(icon, color: Colors.white, size: 19),
-              ),
+            child: Icon(
+              icon,
+              color: Colors.white.withOpacity(iconAlpha),
+              size: 19,
+              shadows: shadows,
             ),
           ),
         ),
