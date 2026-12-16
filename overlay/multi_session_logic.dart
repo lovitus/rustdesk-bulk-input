@@ -1,4 +1,5 @@
 // Pure Dart (no Flutter deps) so it can be unit-tested in CI.
+import 'dart:convert';
 
 /// Normalize a user-entered RustDesk peer ID (strips whitespace).
 String normalizePeerId(String raw) => raw.replaceAll(RegExp(r'\s+'), '');
@@ -17,6 +18,204 @@ String formatSessionLabel({
   final u = username.trim();
   if (u.isNotEmpty) return '$u ($id)';
   return id;
+}
+
+class DesktopQuickPeer {
+  final String id;
+  final String alias;
+  final String hostname;
+  final String username;
+  final String platform;
+  final bool isFavorite;
+  final bool isRecent;
+  final bool isAddressBook;
+
+  const DesktopQuickPeer({
+    required this.id,
+    this.alias = '',
+    this.hostname = '',
+    this.username = '',
+    this.platform = '',
+    this.isFavorite = false,
+    this.isRecent = false,
+    this.isAddressBook = false,
+  });
+
+  String get displayLabel => formatSessionLabel(
+        id: id,
+        alias: alias,
+        hostname: hostname,
+        username: username,
+      );
+
+  DesktopQuickPeer merge(DesktopQuickPeer other) => DesktopQuickPeer(
+        id: id,
+        alias: alias.trim().isNotEmpty ? alias : other.alias,
+        hostname: hostname.trim().isNotEmpty ? hostname : other.hostname,
+        username: username.trim().isNotEmpty ? username : other.username,
+        platform: platform.trim().isNotEmpty ? platform : other.platform,
+        isFavorite: isFavorite || other.isFavorite,
+        isRecent: isRecent || other.isRecent,
+        isAddressBook: isAddressBook || other.isAddressBook,
+      );
+}
+
+enum QuickPeerCategory { all, favorites, recent, addressBook }
+
+String _strField(Map<dynamic, dynamic> m, String key) {
+  final v = m[key];
+  return v is String ? v.trim() : '';
+}
+
+/// Parse `bind.mainLoadRecentPeersForAb(filter: '')` JSON array into peers.
+List<DesktopQuickPeer> parseRecentPeersJson(String raw) {
+  if (raw.trim().isEmpty) return const <DesktopQuickPeer>[];
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return const <DesktopQuickPeer>[];
+    final out = <DesktopQuickPeer>[];
+    for (final item in decoded) {
+      if (item is! Map) continue;
+      final id = normalizePeerId(_strField(item, 'id'));
+      if (id.isEmpty) continue;
+      out.add(DesktopQuickPeer(
+        id: id,
+        alias: _strField(item, 'alias'),
+        hostname: _strField(item, 'hostname'),
+        username: _strField(item, 'username'),
+        platform: _strField(item, 'platform'),
+        isRecent: true,
+      ));
+    }
+    return out;
+  } catch (_) {
+    return const <DesktopQuickPeer>[];
+  }
+}
+
+/// Parse cached `bind.mainLoadAb()` JSON object into address book peers.
+List<DesktopQuickPeer> parseAddressBookPeersJson(String raw) {
+  if (raw.trim().isEmpty) return const <DesktopQuickPeer>[];
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return const <DesktopQuickPeer>[];
+    final abEntries = decoded['ab_entries'];
+    if (abEntries is! List) return const <DesktopQuickPeer>[];
+    final out = <DesktopQuickPeer>[];
+    for (final abEntry in abEntries) {
+      if (abEntry is! Map) continue;
+      final peers = abEntry['peers'];
+      if (peers is! List) continue;
+      for (final item in peers) {
+        if (item is! Map) continue;
+        final id = normalizePeerId(_strField(item, 'id'));
+        if (id.isEmpty) continue;
+        out.add(DesktopQuickPeer(
+          id: id,
+          alias: _strField(item, 'alias'),
+          hostname: _strField(item, 'hostname'),
+          username: _strField(item, 'username'),
+          platform: _strField(item, 'platform'),
+          isAddressBook: true,
+        ));
+      }
+    }
+    return out;
+  } catch (_) {
+    return const <DesktopQuickPeer>[];
+  }
+}
+
+/// Merge recent, favorite IDs, and address-book peers into a single deduplicated
+/// list (preserving favorites first, then recent, then address-book entries).
+List<DesktopQuickPeer> mergeQuickConnectPeers({
+  required List<DesktopQuickPeer> recent,
+  required List<String> favoriteIds,
+  required List<DesktopQuickPeer> addressBook,
+  Map<String, String> aliasOverrides = const <String, String>{},
+}) {
+  final favSet = favoriteIds
+      .map(normalizePeerId)
+      .where((id) => id.isNotEmpty)
+      .toSet();
+  final byId = <String, DesktopQuickPeer>{};
+
+  void upsert(DesktopQuickPeer p) {
+    final existing = byId[p.id];
+    byId[p.id] = existing == null ? p : existing.merge(p);
+  }
+
+  for (final p in recent) {
+    upsert(p);
+  }
+  for (final p in addressBook) {
+    upsert(p);
+  }
+  for (final favId in favoriteIds) {
+    final id = normalizePeerId(favId);
+    if (id.isEmpty) continue;
+    upsert(DesktopQuickPeer(
+      id: id,
+      alias: aliasOverrides[id] ?? '',
+      isFavorite: true,
+    ));
+  }
+
+  final favPeers = <DesktopQuickPeer>[];
+  final otherPeers = <DesktopQuickPeer>[];
+  for (final p in byId.values) {
+    final aliasOverride = aliasOverrides[p.id]?.trim() ?? '';
+    final effective = DesktopQuickPeer(
+      id: p.id,
+      alias: p.alias.isNotEmpty ? p.alias : aliasOverride,
+      hostname: p.hostname,
+      username: p.username,
+      platform: p.platform,
+      isFavorite: p.isFavorite || favSet.contains(p.id),
+      isRecent: p.isRecent,
+      isAddressBook: p.isAddressBook,
+    );
+    if (effective.isFavorite) {
+      favPeers.add(effective);
+    } else {
+      otherPeers.add(effective);
+    }
+  }
+  return List<DesktopQuickPeer>.unmodifiable(<DesktopQuickPeer>[
+    ...favPeers,
+    ...otherPeers,
+  ]);
+}
+
+/// Filter quick-connect peers by category and search query (matches ID without
+/// spaces, alias, hostname, or username, case-insensitively).
+List<DesktopQuickPeer> filterQuickConnectPeers(
+  List<DesktopQuickPeer> peers, {
+  String query = '',
+  QuickPeerCategory category = QuickPeerCategory.all,
+}) {
+  final q = query.trim().toLowerCase();
+  final qCompact = normalizePeerId(q);
+  return peers.where((p) {
+    switch (category) {
+      case QuickPeerCategory.all:
+        break;
+      case QuickPeerCategory.favorites:
+        if (!p.isFavorite) return false;
+        break;
+      case QuickPeerCategory.recent:
+        if (!p.isRecent) return false;
+        break;
+      case QuickPeerCategory.addressBook:
+        if (!p.isAddressBook) return false;
+        break;
+    }
+    if (q.isEmpty) return true;
+    return p.id.toLowerCase().contains(qCompact) ||
+        p.alias.toLowerCase().contains(q) ||
+        p.hostname.toLowerCase().contains(q) ||
+        p.username.toLowerCase().contains(q);
+  }).toList(growable: false);
 }
 
 class SessionEntrySpec {

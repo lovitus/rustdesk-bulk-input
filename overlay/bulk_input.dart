@@ -3,6 +3,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
+import 'bulk_input_history.dart';
 import 'bulk_input_logic.dart';
 import 'multi_session_switcher.dart';
 
@@ -11,6 +12,8 @@ import 'multi_session_switcher.dart';
 /// field / disables the native keyboard; that races with our TextField and
 /// made the keyboard collapse right after showing. The page checks this flag.
 bool bulkInputActive = false;
+
+const String _kToggleBulkInputActionId = 'toggle_bulk_input';
 
 /// Floating button + multiline dialog. Text goes through the remote key-event
 /// channel (KeyEvent.seq) and never touches the system clipboard.
@@ -35,8 +38,12 @@ class _BulkInputButtonState extends State<BulkInputButton> {
   static final ValueNotifier<Offset?> _sharedPos = ValueNotifier<Offset?>(null);
   static String _draft = '';
   static BulkNewlineMode _mode = BulkNewlineMode.shiftEnter;
+  static bool _historyExpanded = false;
   final Set<SessionID> _sendingSessions = <SessionID>{};
   static final Set<SessionID> _globalSending = <SessionID>{};
+  static final Map<FFI, _BulkInputButtonState> _shortcutOwners =
+      <FFI, _BulkInputButtonState>{};
+  static VoidCallback? _activeSubmitCallback;
 
   int? _activePointer;
   Offset? _downGlobal;
@@ -49,6 +56,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     super.initState();
     _sharedPos.addListener(_rebuild);
     widget.ffi.ffiModel.addListener(_rebuild);
+    _registerShortcut(widget.ffi);
   }
 
   @override
@@ -58,13 +66,42 @@ class _BulkInputButtonState extends State<BulkInputButton> {
       oldWidget.ffi.ffiModel.removeListener(_rebuild);
       widget.ffi.ffiModel.addListener(_rebuild);
     }
+    if (!identical(oldWidget.ffi, widget.ffi)) {
+      _unregisterShortcut(oldWidget.ffi);
+      _registerShortcut(widget.ffi);
+    }
   }
 
   @override
   void dispose() {
     _sharedPos.removeListener(_rebuild);
     widget.ffi.ffiModel.removeListener(_rebuild);
+    _unregisterShortcut(widget.ffi);
     super.dispose();
+  }
+
+  void _registerShortcut(FFI ffi) {
+    _shortcutOwners[ffi] = this;
+    ffi.shortcutModel
+        .register(_kToggleBulkInputActionId, _handleShortcutToggle);
+  }
+
+  void _unregisterShortcut(FFI ffi) {
+    if (identical(_shortcutOwners[ffi], this)) {
+      _shortcutOwners.remove(ffi);
+      ffi.shortcutModel.unregister(_kToggleBulkInputActionId);
+    }
+  }
+
+  void _handleShortcutToggle() {
+    if (!mounted) return;
+    if (bulkInputActive) {
+      _activeSubmitCallback?.call();
+      return;
+    }
+    if (_allowed(widget.ffi)) {
+      _open();
+    }
   }
 
   void _rebuild() {
@@ -248,6 +285,87 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     );
   }
 
+  Widget _buildMobileHistoryRow(
+    BuildContext ctx,
+    BulkHistoryEntry entry,
+    TextEditingController controller,
+    void Function(VoidCallback) setS,
+    VoidCallback clearError,
+  ) {
+    final theme = Theme.of(ctx);
+    final accent = theme.colorScheme.primary;
+    final preview = bulkHistoryPreview(entry.text, maxChars: 120);
+    return InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: () {
+        controller.value = TextEditingValue(
+          text: entry.text,
+          selection: TextSelection.collapsed(offset: entry.text.length),
+        );
+        clearError();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        decoration: BoxDecoration(
+          color: entry.pinned
+              ? accent.withOpacity(0.10)
+              : theme.dividerColor.withOpacity(0.06),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: entry.pinned
+                ? accent.withOpacity(0.35)
+                : theme.dividerColor.withOpacity(0.25),
+            width: 0.75,
+          ),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Text(
+                preview,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.25,
+                  fontWeight:
+                      entry.pinned ? FontWeight.w600 : FontWeight.normal,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            IconButton(
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+              iconSize: 16,
+              tooltip: entry.pinned ? 'Unpin' : 'Pin to top',
+              icon: Icon(
+                entry.pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                color: entry.pinned ? accent : theme.hintColor,
+              ),
+              onPressed: () {
+                BulkInputHistoryStore.instance.togglePin(entry.text);
+                setS(() {});
+              },
+            ),
+            IconButton(
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+              iconSize: 16,
+              tooltip: 'Remove',
+              icon: Icon(Icons.close, color: theme.hintColor),
+              onPressed: () {
+                BulkInputHistoryStore.instance.remove(entry.text);
+                setS(() {});
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _open() async {
     if (bulkInputActive) return;
     final ffi = widget.ffi;
@@ -263,6 +381,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     String? error;
     var sendToAll = false;
     var initialShowScheduled = false;
+    BulkInputHistoryStore.instance.refresh();
     late final DialogRoute<void> route;
 
     Future<void> showKeyboard() async {
@@ -290,70 +409,234 @@ class _BulkInputButtonState extends State<BulkInputButton> {
         final eligibleAll = MobileSessionManager.instance.activeFfis
             .where(_allowed)
             .toList(growable: false);
+        final history = BulkInputHistoryStore.instance.entries.value;
+        final pinned = history.where((e) => e.pinned).toList(growable: false);
+        final recent = history.where((e) => !e.pinned).toList(growable: false);
+        final lastSent = recent.isNotEmpty
+            ? recent.first
+            : (pinned.isNotEmpty ? pinned.first : null);
+
+        void submit() {
+          final targets = sendToAll && eligibleAll.length > 1
+              ? eligibleAll
+              : <FFI>[ffi];
+          if (targets.any((t) => _globalSending.contains(t.sessionId))) {
+            setS(() => error = 'Previous send still running');
+            return;
+          }
+          if (targets.isEmpty ||
+              !targets.every(_allowed) ||
+              !_sessionAlive(ffi, owner)) {
+            setS(() => error = 'Keyboard input not allowed');
+            return;
+          }
+          final t = c.text;
+          if (t.isEmpty) {
+            Navigator.pop(ctx);
+            return;
+          }
+          BulkInputHistoryStore.instance.record(t);
+          c.removeListener(saveDraft);
+          _draft = '';
+          Navigator.pop(ctx);
+          _sendTargets(targets, owner, t);
+        }
+
+        _activeSubmitCallback = submit;
+
         return AlertDialog(
           title: const Text('Bulk input'),
           content: SingleChildScrollView(
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              TextField(
-                controller: c,
-                focusNode: focus,
-                minLines: 6,
-                maxLines: 12,
-                keyboardType: TextInputType.multiline,
-                decoration: const InputDecoration(border: OutlineInputBorder()),
-              ),
-              if (error != null)
-                Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child:
-                        Text(error!, style: const TextStyle(color: Colors.red))),
-              const SizedBox(height: 4),
-              Row(children: [
-                IconButton(
-                  icon: const Icon(Icons.keyboard),
-                  tooltip: 'Show keyboard',
-                  onPressed: showKeyboard,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: c,
+                  focusNode: focus,
+                  minLines: _historyExpanded && history.isNotEmpty ? 4 : 6,
+                  maxLines: _historyExpanded && history.isNotEmpty ? 8 : 12,
+                  keyboardType: TextInputType.multiline,
+                  decoration:
+                      const InputDecoration(border: OutlineInputBorder()),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.keyboard_hide),
-                  tooltip: 'Hide keyboard',
-                  onPressed: () {
-                    ++generation; // cancel any pending show
-                    focus.unfocus();
-                  },
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                    child: DropdownButton<BulkNewlineMode>(
-                  isExpanded: true,
-                  value: _mode,
-                  items: const [
-                    DropdownMenuItem(
-                        value: BulkNewlineMode.shiftEnter,
-                        child: Text('Newline = Shift+Enter (safe)')),
-                    DropdownMenuItem(
-                        value: BulkNewlineMode.enter,
-                        child: Text('Newline = Enter (may execute)')),
-                    DropdownMenuItem(
-                        value: BulkNewlineMode.space,
-                        child: Text('Newline = space')),
-                  ],
-                  onChanged: (v) => setS(() => _mode = v ?? _mode),
-                )),
-              ]),
-              if (eligibleAll.length > 1)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  value: sendToAll,
-                  onChanged: (v) => setS(() => sendToAll = v ?? false),
-                  title: Text(
-                    'Broadcast to all ${eligibleAll.length} connected devices',
-                    style: const TextStyle(fontSize: 13),
+                if (error != null)
+                  Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(error!,
+                          style: const TextStyle(color: Colors.red))),
+                const SizedBox(height: 4),
+                Row(children: [
+                  IconButton(
+                    icon: const Icon(Icons.keyboard),
+                    tooltip: 'Show keyboard',
+                    onPressed: showKeyboard,
                   ),
-                ),
-            ]),
+                  IconButton(
+                    icon: const Icon(Icons.keyboard_hide),
+                    tooltip: 'Hide keyboard',
+                    onPressed: () {
+                      ++generation; // cancel any pending show
+                      focus.unfocus();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                      child: DropdownButton<BulkNewlineMode>(
+                    isExpanded: true,
+                    value: _mode,
+                    items: const [
+                      DropdownMenuItem(
+                          value: BulkNewlineMode.shiftEnter,
+                          child: Text('Newline = Shift+Enter (safe)')),
+                      DropdownMenuItem(
+                          value: BulkNewlineMode.enter,
+                          child: Text('Newline = Enter (may execute)')),
+                      DropdownMenuItem(
+                          value: BulkNewlineMode.space,
+                          child: Text('Newline = space')),
+                    ],
+                    onChanged: (v) => setS(() => _mode = v ?? _mode),
+                  )),
+                ]),
+                if (history.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(6),
+                          onTap: () =>
+                              setS(() => _historyExpanded = !_historyExpanded),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 4),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.history, size: 16),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    'History (${history.length})',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                Icon(
+                                  _historyExpanded
+                                      ? Icons.expand_less
+                                      : Icons.expand_more,
+                                  size: 18,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      if (!_historyExpanded && lastSent != null)
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 28),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          icon: const Icon(Icons.replay, size: 14),
+                          label: const Text('Last',
+                              style: TextStyle(fontSize: 12)),
+                          onPressed: () {
+                            c.value = TextEditingValue(
+                              text: lastSent.text,
+                              selection: TextSelection.collapsed(
+                                  offset: lastSent.text.length),
+                            );
+                            if (error != null) setS(() => error = null);
+                          },
+                        ),
+                      if (_historyExpanded && recent.isNotEmpty)
+                        Tooltip(
+                          message: 'Clear unpinned history',
+                          child: TextButton(
+                            style: TextButton.styleFrom(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: const Size(0, 28),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () {
+                              BulkInputHistoryStore.instance.clearUnpinned();
+                              setS(() {});
+                            },
+                            child: const Text('Clear',
+                                style: TextStyle(fontSize: 12)),
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (_historyExpanded)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 185),
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              for (var i = 0; i < pinned.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 5),
+                                _buildMobileHistoryRow(
+                                  ctx,
+                                  pinned[i],
+                                  c,
+                                  setS,
+                                  () {
+                                    if (error != null) setS(() => error = null);
+                                  },
+                                ),
+                              ],
+                              if (pinned.isNotEmpty && recent.isNotEmpty)
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(vertical: 6),
+                                  child: Divider(height: 1),
+                                ),
+                              for (var i = 0; i < recent.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 5),
+                                _buildMobileHistoryRow(
+                                  ctx,
+                                  recent[i],
+                                  c,
+                                  setS,
+                                  () {
+                                    if (error != null) setS(() => error = null);
+                                  },
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+                if (eligibleAll.length > 1)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: sendToAll,
+                    onChanged: (v) => setS(() => sendToAll = v ?? false),
+                    title: Text(
+                      'Broadcast to all ${eligibleAll.length} connected devices',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -361,26 +644,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
                 child: const Text('Close')),
             TextButton(onPressed: () => c.clear(), child: const Text('Clear')),
             ElevatedButton(
-                onPressed: () {
-                  final targets = sendToAll && eligibleAll.length > 1
-                      ? eligibleAll
-                      : <FFI>[ffi];
-                  if (targets.any((t) => _globalSending.contains(t.sessionId))) {
-                    setS(() => error = 'Previous send still running');
-                    return;
-                  }
-                  if (targets.isEmpty ||
-                      !targets.every(_allowed) ||
-                      !_sessionAlive(ffi, owner)) {
-                    setS(() => error = 'Keyboard input not allowed');
-                    return;
-                  }
-                  final t = c.text;
-                  c.removeListener(saveDraft);
-                  _draft = '';
-                  Navigator.pop(ctx);
-                  _sendTargets(targets, owner, t);
-                },
+                onPressed: submit,
                 child: Text(sendToAll && eligibleAll.length > 1
                     ? 'Send (${eligibleAll.length})'
                     : 'Send')),
@@ -397,6 +661,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
       // controller/focus node are still used by the exit animation until now
       await route.completed;
     } finally {
+      _activeSubmitCallback = null;
       ++generation;
       c.dispose();
       focus.dispose();

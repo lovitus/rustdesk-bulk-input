@@ -99,4 +99,83 @@ void main() {
     expect(deck.activeIndex, -1);
     expect(deck.hasForegroundSession, isFalse);
   });
+
+  group('desktop quick-connect peers', () {
+    test('parses recent and address book JSON and merges with favorites', () {
+      final recent = parseRecentPeersJson('''
+        [
+          {"id": "111 222 333", "hostname": "win-dev", "username": "alice", "platform": "Windows", "alias": ""},
+          {"id": "444555666", "hostname": "mac-mini", "username": "bob", "platform": "macOS", "alias": "Office Mac"}
+        ]
+      ''');
+      final ab = parseAddressBookPeersJson('''
+        {
+          "access_token": "tok",
+          "ab_entries": [
+            {
+              "name": "Personal",
+              "peers": [
+                {"id": "111222333", "alias": "Win Workstation", "hostname": "win-dev", "platform": "Windows"},
+                {"id": "777888999", "alias": "Linux Build", "hostname": "ci-01", "platform": "Linux"}
+              ]
+            }
+          ]
+        }
+      ''');
+      final merged = mergeQuickConnectPeers(
+        recent: recent,
+        favoriteIds: const ['444 555 666', '999000111'],
+        addressBook: ab,
+        aliasOverrides: const {'999000111': 'Home NAS'},
+      );
+
+      // Favorites appear first (444555666 + 999000111), then non-favorites (111222333 + 777888999)
+      expect(merged.map((p) => p.id).toList(),
+          ['444555666', '999000111', '111222333', '777888999']);
+      // 111222333 merged alias from address book while retaining isRecent
+      final win = merged.firstWhere((p) => p.id == '111222333');
+      expect(win.displayLabel, 'Win Workstation');
+      expect(win.isRecent, isTrue);
+      expect(win.isAddressBook, isTrue);
+      expect(win.isFavorite, isFalse);
+
+      final nas = merged.firstWhere((p) => p.id == '999000111');
+      expect(nas.displayLabel, 'Home NAS');
+      expect(nas.isFavorite, isTrue);
+
+      // Filtering by category and query (including spaced ID and case-insensitive alias)
+      expect(
+        filterQuickConnectPeers(merged, category: QuickPeerCategory.favorites)
+            .map((p) => p.id)
+            .toList(),
+        ['444555666', '999000111'],
+      );
+      expect(
+        filterQuickConnectPeers(merged, query: '111 222')
+            .map((p) => p.id)
+            .toList(),
+        ['111222333'],
+      );
+      expect(
+        filterQuickConnectPeers(merged, query: 'OFFICE')
+            .map((p) => p.id)
+            .toList(),
+        ['444555666'],
+      );
+      expect(
+        filterQuickConnectPeers(merged,
+                query: 'ci-01', category: QuickPeerCategory.addressBook)
+            .map((p) => p.id)
+            .toList(),
+        ['777888999'],
+      );
+    });
+
+    test('handles malformed or empty peer JSON gracefully', () {
+      expect(parseRecentPeersJson(''), isEmpty);
+      expect(parseRecentPeersJson('{bad'), isEmpty);
+      expect(parseAddressBookPeersJson(''), isEmpty);
+      expect(parseAddressBookPeersJson('[]'), isEmpty);
+    });
+  });
 }

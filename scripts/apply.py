@@ -11,6 +11,7 @@ here = pathlib.Path(__file__).resolve().parent.parent / 'overlay'
 w = up / 'flutter/lib/mobile/widgets'
 for f in (
     'bulk_input.dart',
+    'bulk_input_history.dart',
     'bulk_input_logic.dart',
     'multi_session_logic.dart',
     'multi_session_switcher.dart',
@@ -1056,14 +1057,16 @@ if 'void _beginBulkLocalInput()' not in ds_remote:
     if (!mounted) return;
     if (isMacOS) {
       _macOSLocalFocusLost = false;
-      _syncMacOSKeyboardGrab(reassert: true);
+      _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
     } else if (isWindows) {
       if (!_isWindowBlur && _windowsCanFocusRemoteInput) {
         _rawKeyFocusNode.requestFocus();
       }
     } else {
-      _rawKeyFocusNode.requestFocus();
-      _ffi.inputModel.enterOrLeave(true);
+      if (_isSelectedTab) {
+        _rawKeyFocusNode.requestFocus();
+        _ffi.inputModel.enterOrLeave(true);
+      }
     }
   }
 
@@ -1084,6 +1087,7 @@ if 'DesktopFloatingOverlayLayer(' not in ds_remote:
                       id: widget.id,
                       ffi: _ffi,
                       tabController: widget.tabController,
+                      isRemoteFocused: () => _rawKeyFocusNode.hasPrimaryFocus,
                       onBeginLocalInput: _beginBulkLocalInput,
                       onEndLocalInput: _endBulkLocalInput,
                     )),
@@ -1095,7 +1099,165 @@ if 'DesktopFloatingOverlayLayer(' not in ds_remote:
 write_utf8(dp, ds_remote)
 
 # ==============================================================================
-# 7. Apply isolated Rust low-latency / CPU / memory performance overlay patches
+# 7. Patch flutter/lib/desktop/pages/remote_tab_page.dart (in-place Quick
+#    Connect without activating Main window or exiting macOS fullscreen)
+# ==============================================================================
+tp = up / 'flutter/lib/desktop/pages/remote_tab_page.dart'
+ts = read_utf8(tp)
+
+TAB_DESKTOP_IMP = "import 'package:flutter_hbb/desktop/widgets/desktop_floating_controls.dart';\n"
+if TAB_DESKTOP_IMP not in ts:
+    ts = patch_once(
+        ts,
+        "import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';\n",
+        "import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';\n" + TAB_DESKTOP_IMP,
+        'remote_tab_page.dart desktop_floating_controls import',
+    )
+
+if 'registerDesktopQuickConnectHandler(' not in ts:
+    ts = patch_once(
+        ts,
+        """  @override
+  void initState() {
+    super.initState();
+
+    if (!_isScreenRectSet) {""",
+        """  @override
+  void initState() {
+    super.initState();
+    registerDesktopQuickConnectHandler(tabController, _openPeerTabInPlace);
+
+    if (!_isScreenRectSet) {""",
+        'remote_tab_page.dart registerDesktopQuickConnectHandler',
+    )
+
+if 'Future<void> _openPeerTabInPlace(' not in ts:
+    ts = patch_once(
+        ts,
+        """  _update_remote_count() =>
+      RemoteCountState.find().value = tabController.length;""",
+        """  @override
+  void dispose() {
+    unregisterDesktopQuickConnectHandler(tabController, _openPeerTabInPlace);
+    super.dispose();
+  }
+
+  Future<void> _openPeerTabInPlace(String rawId) async {
+    var id = rawId.trim().replaceAll(' ', '');
+    if (id.isEmpty) return;
+    final oldId = id;
+    try {
+      id = await bind.mainHandleRelayId(id: id);
+    } catch (_) {}
+    final forceRelay = id != oldId ? true : null;
+    if (!mounted || id.isEmpty) return;
+    if (tabController.jumpToByKey(id)) {
+      return;
+    }
+    ConnectionTypeState.init(id);
+    tabController.add(TabInfo(
+      key: id,
+      label: id,
+      selectedIcon: selectedIcon,
+      unselectedIcon: unselectedIcon,
+      onTabCloseButton: () async {
+        if (await desktopTryShowTabAuditDialogCloseCancelled(
+          id: id,
+          tabController: tabController,
+        )) {
+          return;
+        }
+        tabController.closeBy(id);
+      },
+      page: RemotePage(
+        key: ValueKey(id),
+        id: id,
+        toolbarState: ToolbarState(),
+        tabController: tabController,
+        forceRelay: forceRelay,
+      ),
+    ));
+    _update_remote_count();
+  }
+
+  _update_remote_count() =>
+      RemoteCountState.find().value = tabController.length;""",
+        'remote_tab_page.dart _openPeerTabInPlace & dispose',
+    )
+
+write_utf8(tp, ts)
+
+# ==============================================================================
+# 8. Patch src/keyboard/shortcuts.rs (unconditional Primary+Alt+Shift+B toggle
+#    for Bulk Input across remote/local focus without leaking keys to remote)
+# ==============================================================================
+sp = up / 'src/keyboard/shortcuts.rs'
+sr = read_utf8(sp)
+
+sr = patch_once(
+    sr,
+    '    pub const TOGGLE_VIEW_ONLY: &str          = "toggle_view_only";\n}',
+    '    pub const TOGGLE_VIEW_ONLY: &str          = "toggle_view_only";\n'
+    '    pub const TOGGLE_BULK_INPUT: &str         = "toggle_bulk_input";\n}',
+    'shortcuts.rs action_id::TOGGLE_BULK_INPUT',
+)
+
+sr = patch_once(
+    sr,
+    """pub fn match_event(event: &rdev::Event) -> Option<String> {
+    let bindings = current();
+    if !bindings.enabled || bindings.pass_through {
+        return None;
+    }
+    // Note: `match_normalized` re-checks both flags below — this short-circuit
+    // is just to avoid the `event_to_key_name` + `get_modifiers_state` work
+    // in the common bypass case.
+    let key_name = event_to_key_name(event)?;
+    let (alt, ctrl, shift, command) =
+        crate::keyboard::client::get_modifiers_state(false, false, false, false);
+    let mods = normalize_modifiers(alt, ctrl, shift, command);
+    let action = match_normalized(&key_name, &mods, &bindings)?;""",
+    """pub fn match_event(event: &rdev::Event) -> Option<String> {
+    let key_name = event_to_key_name(event)?;
+    let bindings = current();
+    let is_bulk_key = key_name == "b";
+    if !is_bulk_key && (!bindings.enabled || bindings.pass_through) {
+        return None;
+    }
+    let (alt, ctrl, shift, command) =
+        crate::keyboard::client::get_modifiers_state(false, false, false, false);
+    let mods = normalize_modifiers(alt, ctrl, shift, command);
+    let action = if is_bulk_key
+        && mods == [Modifier::Primary, Modifier::Alt, Modifier::Shift]
+    {
+        action_id::TOGGLE_BULK_INPUT
+    } else {
+        match_normalized(&key_name, &mods, &bindings)?
+    };""",
+    'shortcuts.rs match_event toggle_bulk_input',
+)
+
+sr = patch_once(
+    sr,
+    """pub fn runs_on_release(action_id: &str) -> bool {
+    // A clipboard consent dialog can consume the trigger release. Web keeps
+    // this action on key-down for browser clipboard user activation.
+    action_id == action_id::SEND_CLIPBOARD_KEYSTROKES || RELEASE_ACTION_IDS.contains(&action_id)
+}""",
+    """pub fn runs_on_release(action_id: &str) -> bool {
+    // A clipboard consent dialog can consume the trigger release. Web keeps
+    // this action on key-down for browser clipboard user activation.
+    action_id == action_id::TOGGLE_BULK_INPUT
+        || action_id == action_id::SEND_CLIPBOARD_KEYSTROKES
+        || RELEASE_ACTION_IDS.contains(&action_id)
+}""",
+    'shortcuts.rs runs_on_release toggle_bulk_input',
+)
+
+write_utf8(sp, sr)
+
+# ==============================================================================
+# 9. Apply isolated Rust low-latency / CPU / memory performance overlay patches
 # ==============================================================================
 from apply_perf import apply_perf_patches
 

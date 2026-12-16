@@ -273,7 +273,9 @@ jobs:
           flutter analyze --no-fatal-infos --no-fatal-warnings \
             lib/desktop/widgets/desktop_floating_controls.dart \
             lib/desktop/pages/remote_page.dart \
+            lib/desktop/pages/remote_tab_page.dart \
             lib/mobile/widgets/bulk_input.dart \
+            lib/mobile/widgets/bulk_input_history.dart \
             lib/mobile/widgets/bulk_input_logic.dart \
             lib/mobile/widgets/multi_session_logic.dart \
             lib/mobile/widgets/multi_session_switcher.dart \
@@ -403,7 +405,9 @@ jobs:
           flutter analyze --no-fatal-infos --no-fatal-warnings \
             lib/desktop/widgets/desktop_floating_controls.dart \
             lib/desktop/pages/remote_page.dart \
+            lib/desktop/pages/remote_tab_page.dart \
             lib/mobile/widgets/bulk_input.dart \
+            lib/mobile/widgets/bulk_input_history.dart \
             lib/mobile/widgets/bulk_input_logic.dart \
             lib/mobile/widgets/multi_session_logic.dart \
             lib/mobile/widgets/multi_session_switcher.dart \
@@ -514,7 +518,9 @@ jobs:
           flutter analyze --no-fatal-infos --no-fatal-warnings \
             lib/desktop/widgets/desktop_floating_controls.dart \
             lib/desktop/pages/remote_page.dart \
+            lib/desktop/pages/remote_tab_page.dart \
             lib/mobile/widgets/bulk_input.dart \
+            lib/mobile/widgets/bulk_input_history.dart \
             lib/mobile/widgets/bulk_input_logic.dart \
             lib/mobile/widgets/multi_session_logic.dart \
             lib/mobile/widgets/multi_session_switcher.dart \
