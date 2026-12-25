@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/privacy_guard_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/mobile/widgets/bulk_input_history.dart';
@@ -108,6 +109,10 @@ class DesktopFloatingOverlayLayer extends StatelessWidget {
               viewportSize: vpSize,
               onBeginLocalInput: onBeginLocalInput,
               onEndLocalInput: onEndLocalInput,
+            ),
+            PrivacyModePersistentBanner(
+              peerId: id,
+              ffi: ffi,
             ),
           ],
         );
@@ -1086,6 +1091,7 @@ class _DesktopSessionSwitcherCapsuleState
     super.initState();
     _sharedPos.addListener(_rebuild);
     widget.ffi.ffiModel.addListener(_rebuild);
+    PrivacyAlertController.instance.addListener(_rebuild);
     _tabSub = widget.tabController?.state.listen((_) => _rebuild());
   }
 
@@ -1106,6 +1112,7 @@ class _DesktopSessionSwitcherCapsuleState
   void dispose() {
     _sharedPos.removeListener(_rebuild);
     widget.ffi.ffiModel.removeListener(_rebuild);
+    PrivacyAlertController.instance.removeListener(_rebuild);
     _tabSub?.cancel();
     super.dispose();
   }
@@ -1215,6 +1222,10 @@ class _DesktopSessionSwitcherCapsuleState
     );
 
     final label = _resolveDesktopSessionLabel(widget.id, widget.ffi);
+    final hasPrivacyWarn =
+        PrivacyAlertController.instance.hasWarningFor(widget.id) ||
+            PrivacyAlertController.instance
+                .hasAnyWarning(tabs.map((t) => t.key));
     final active = _pressedZone != 0 || _dragging;
     final hovered = _hoverZone != 0;
     final bgAlpha = active ? 0.54 : (hovered ? 0.40 : 0.26);
@@ -1289,13 +1300,17 @@ class _DesktopSessionSwitcherCapsuleState
             if (_pressedZone != 0) setState(() => _pressedZone = 0);
           },
           child: Material(
-            color: Colors.black.withOpacity(bgAlpha),
+            color: hasPrivacyWarn
+                ? const Color(0xFF7F1D1D).withOpacity(active ? 0.80 : 0.58)
+                : Colors.black.withOpacity(bgAlpha),
             elevation: 0,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(radius),
               side: BorderSide(
-                color: Colors.white.withOpacity(borderAlpha),
-                width: 0.75,
+                color: hasPrivacyWarn
+                    ? Colors.redAccent.shade100
+                    : Colors.white.withOpacity(borderAlpha),
+                width: hasPrivacyWarn ? 1.2 : 0.75,
               ),
             ),
             clipBehavior: Clip.antiAlias,
@@ -1420,6 +1435,31 @@ class _DesktopSessionSwitcherCapsuleState
                             ),
                           ),
                   ),
+                  if (hasPrivacyWarn)
+                    Positioned(
+                      top: 3,
+                      right: 5,
+                      child: IgnorePointer(
+                        child: Container(
+                          width: 13,
+                          height: 13,
+                          decoration: const BoxDecoration(
+                            color: Color(0xFFD32F2F),
+                            shape: BoxShape.circle,
+                          ),
+                          alignment: Alignment.center,
+                          child: const Text(
+                            '!',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 9,
+                              fontWeight: FontWeight.w900,
+                              height: 1.0,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -1610,35 +1650,66 @@ class _DesktopSessionSwitcherCapsuleState
                                     tab.key, tabFfi);
                                 final subtitle =
                                     title == tab.key ? null : tab.key;
+                                final hasTabPrivacyWarn =
+                                    PrivacyAlertController.instance
+                                        .hasWarningFor(tab.key);
                                 return ListTile(
                                   dense: true,
                                   visualDensity: VisualDensity.compact,
                                   selected: isCurrent,
                                   leading: CircleAvatar(
                                     radius: 12,
-                                    backgroundColor: isCurrent
-                                        ? MyTheme.accent
-                                        : Colors.grey.withOpacity(0.25),
+                                    backgroundColor: hasTabPrivacyWarn
+                                        ? const Color(0xFFD32F2F)
+                                        : (isCurrent
+                                            ? MyTheme.accent
+                                            : Colors.grey.withOpacity(0.25)),
                                     child: Text(
-                                      '${i + 1}',
+                                      hasTabPrivacyWarn ? '!' : '${i + 1}',
                                       style: TextStyle(
                                         fontSize: 11,
                                         fontWeight: FontWeight.w700,
-                                        color: isCurrent
+                                        color: (hasTabPrivacyWarn || isCurrent)
                                             ? Colors.white
                                             : theme.textTheme.bodyMedium?.color,
                                       ),
                                     ),
                                   ),
-                                  title: Text(
-                                    title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontWeight: isCurrent
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                    ),
+                                  title: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontWeight: isCurrent
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                      if (hasTabPrivacyWarn) ...[
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 5, vertical: 1),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFFD32F2F),
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: const Text(
+                                            '隐私屏未生效',
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
                                   subtitle: subtitle == null
                                       ? null
@@ -1662,6 +1733,10 @@ class _DesktopSessionSwitcherCapsuleState
                                   ),
                                   onTap: () {
                                     close();
+                                    if (hasTabPrivacyWarn) {
+                                      PrivacyAlertController.instance
+                                          .reopenBanner(tab.key);
+                                    }
                                     if (!isCurrent) {
                                       ctrl?.jumpTo(i);
                                     }

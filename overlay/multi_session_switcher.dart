@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/common/widgets/privacy_guard_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/pages/remote_page.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -616,12 +617,14 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
     super.initState();
     _mgr.addListener(_rebuild);
     _sharedPos.addListener(_rebuild);
+    PrivacyAlertController.instance.addListener(_rebuild);
   }
 
   @override
   void dispose() {
     _mgr.removeListener(_rebuild);
     _sharedPos.removeListener(_rebuild);
+    PrivacyAlertController.instance.removeListener(_rebuild);
     super.dispose();
   }
 
@@ -663,6 +666,10 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
     );
 
     final label = cur?.resolveLabel() ?? widget.ffi.id;
+    final hasPrivacyWarn =
+        PrivacyAlertController.instance.hasWarningFor(widget.ffi.id) ||
+            PrivacyAlertController.instance
+                .hasAnyWarning(_mgr.sessions.map((s) => s.id));
     final active = _pressedZone != 0 || _dragging;
     final iconAlpha = active ? 0.95 : 0.74;
     final textAlpha = active ? 0.95 : 0.78;
@@ -729,13 +736,17 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
           if (_pressedZone != 0) setState(() => _pressedZone = 0);
         },
         child: Material(
-          color: Colors.black.withOpacity(active ? 0.52 : 0.26),
+          color: hasPrivacyWarn
+              ? const Color(0xFF7F1D1D).withOpacity(active ? 0.78 : 0.56)
+              : Colors.black.withOpacity(active ? 0.52 : 0.26),
           elevation: 0,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(radius),
             side: BorderSide(
-              color: Colors.white.withOpacity(active ? 0.45 : 0.24),
-              width: 0.75,
+              color: hasPrivacyWarn
+                  ? Colors.redAccent.shade100
+                  : Colors.white.withOpacity(active ? 0.45 : 0.24),
+              width: hasPrivacyWarn ? 1.2 : 0.75,
             ),
           ),
           clipBehavior: Clip.antiAlias,
@@ -856,6 +867,31 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
                           ),
                         ),
                 ),
+                if (hasPrivacyWarn)
+                  Positioned(
+                    top: 3,
+                    right: 5,
+                    child: IgnorePointer(
+                      child: Container(
+                        width: 13,
+                        height: 13,
+                        decoration: const BoxDecoration(
+                          color: Color(0xFFD32F2F),
+                          shape: BoxShape.circle,
+                        ),
+                        alignment: Alignment.center,
+                        child: const Text(
+                          '!',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w900,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -949,6 +985,7 @@ class _SessionSwitcherSheetState extends State<_SessionSwitcherSheet> {
   void initState() {
     super.initState();
     _mgr.addListener(_onUpdate);
+    PrivacyAlertController.instance.addListener(_onUpdate);
     gFFI.recentPeersModel.addListener(_onUpdate);
     gFFI.favoritePeersModel.addListener(_onUpdate);
     gFFI.abModel.peersModel.addListener(_onUpdate);
@@ -966,6 +1003,7 @@ class _SessionSwitcherSheetState extends State<_SessionSwitcherSheet> {
   @override
   void dispose() {
     _mgr.removeListener(_onUpdate);
+    PrivacyAlertController.instance.removeListener(_onUpdate);
     gFFI.recentPeersModel.removeListener(_onUpdate);
     gFFI.favoritePeersModel.removeListener(_onUpdate);
     gFFI.abModel.peersModel.removeListener(_onUpdate);
@@ -1110,25 +1148,40 @@ class _SessionSwitcherSheetState extends State<_SessionSwitcherSheet> {
                     itemBuilder: (ctx, i) {
                       final s = sessions[i];
                       final selected = s.id == activeId;
+                      final hasWarn =
+                          PrivacyAlertController.instance.hasWarningFor(s.id);
                       return ChoiceChip(
                         selected: selected,
-                        selectedColor: Colors.blueAccent.withOpacity(0.35),
-                        backgroundColor: const Color(0xFF283040),
+                        selectedColor: hasWarn
+                            ? const Color(0xFFD32F2F).withOpacity(0.50)
+                            : Colors.blueAccent.withOpacity(0.35),
+                        backgroundColor: hasWarn
+                            ? const Color(0xFF5F1616)
+                            : const Color(0xFF283040),
                         side: BorderSide(
-                          color: selected
-                              ? Colors.lightBlueAccent
-                              : Colors.white24,
+                          color: hasWarn
+                              ? Colors.redAccent.shade100
+                              : (selected
+                                  ? Colors.lightBlueAccent
+                                  : Colors.white24),
                         ),
                         label: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(
-                              Icons.circle,
-                              size: 9,
-                              color: s.isConnected
-                                  ? Colors.greenAccent
-                                  : Colors.amberAccent,
-                            ),
+                            if (hasWarn)
+                              const Icon(
+                                Icons.warning_amber_rounded,
+                                size: 14,
+                                color: Colors.amberAccent,
+                              )
+                            else
+                              Icon(
+                                Icons.circle,
+                                size: 9,
+                                color: s.isConnected
+                                    ? Colors.greenAccent
+                                    : Colors.amberAccent,
+                              ),
                             const SizedBox(width: 6),
                             Text(
                               s.resolveLabel(),
@@ -1156,6 +1209,9 @@ class _SessionSwitcherSheetState extends State<_SessionSwitcherSheet> {
                         ),
                         onSelected: (_) {
                           Navigator.of(context).pop();
+                          if (hasWarn) {
+                            PrivacyAlertController.instance.reopenBanner(s.id);
+                          }
                           _mgr.switchToIndex(i);
                         },
                       );

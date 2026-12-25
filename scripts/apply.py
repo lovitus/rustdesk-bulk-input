@@ -1262,4 +1262,12 @@ write_utf8(sp, sr)
 from apply_perf import apply_perf_patches
 
 apply_perf_patches(up)
+
+# ==============================================================================
+# 10. Apply per-device Privacy Mode, Auto-Lock, persistent failure alert banner,
+#     and AI-safe controlled-host privacy input hooks
+# ==============================================================================
+from apply_privacy import apply_privacy_patches
+
+apply_privacy_patches(up)
 print('patched')

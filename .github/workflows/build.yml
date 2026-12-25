@@ -120,10 +120,11 @@ jobs:
       - name: Unit tests
         run: |
           mkdir -p t/lib t/test && cd t
-          cp ../patch/overlay/bulk_input_logic.dart ../patch/overlay/multi_session_logic.dart lib/
-          cp ../patch/overlay/bulk_input_logic_test.dart ../patch/overlay/multi_session_logic_test.dart test/
+          cp ../patch/overlay/bulk_input_logic.dart ../patch/overlay/multi_session_logic.dart ../patch/overlay/privacy_guard_logic.dart lib/
+          cp ../patch/overlay/bulk_input_logic_test.dart ../patch/overlay/multi_session_logic_test.dart ../patch/overlay/privacy_guard_logic_test.dart test/
           sed -i "s#import 'bulk_input_logic.dart'#import 'package:t/bulk_input_logic.dart'#" test/bulk_input_logic_test.dart
           sed -i "s#import 'multi_session_logic.dart'#import 'package:t/multi_session_logic.dart'#" test/multi_session_logic_test.dart
+          sed -i "s#import 'privacy_guard_logic.dart'#import 'package:t/privacy_guard_logic.dart'#" test/privacy_guard_logic_test.dart
           printf 'name: t\nenvironment:\n  sdk: ">=3.0.0 <4.0.0"\ndev_dependencies:\n  test: any\n' > pubspec.yaml
           dart pub get && dart test
 
@@ -283,6 +284,9 @@ jobs:
             lib/main.dart \
             lib/common.dart \
             lib/common/widgets/dialog.dart \
+            lib/common/widgets/peer_card.dart \
+            lib/common/widgets/privacy_guard_logic.dart \
+            lib/common/widgets/privacy_guard_widgets.dart \
             lib/models/model.dart
       - name: Build APK
         working-directory: up
@@ -318,6 +322,7 @@ jobs:
           # the new Dart code must be compiled into the AOT snapshot
           unzip -p "$APK" lib/${{ matrix.job.abi }}/libapp.so | grep -aq "BulkInputButton"
           unzip -p "$APK" lib/${{ matrix.job.abi }}/libapp.so | grep -aq "SessionSwitcherCapsule"
+          unzip -p "$APK" lib/${{ matrix.job.abi }}/libapp.so | grep -aq "PrivacyModePersistentBanner"
           sha256sum "$APK" | tee "$APK.sha256"
       - uses: actions/upload-artifact@v4
         with:
@@ -415,18 +420,33 @@ jobs:
             lib/main.dart \
             lib/common.dart \
             lib/common/widgets/dialog.dart \
+            lib/common/widgets/peer_card.dart \
+            lib/common/widgets/privacy_guard_logic.dart \
+            lib/common/widgets/privacy_guard_widgets.dart \
             lib/models/model.dart
       - name: Build RustDesk Windows x64
         working-directory: up
         run: |
           python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           Move-Item -Force ./flutter/build/windows/x64/runner/Release ./rustdesk
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+      - name: Build & bundle WindowInjection.dll (Windows privacy mode 1)
+        shell: cmd
+        run: |
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow || exit /b 1
+          cd RustDeskTempTopMostWindow || exit /b 1
+          git checkout ecd8d6a139eee76845ea66423fb739af450fda90 || exit /b 1
+          msbuild WindowInjection\WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10 || exit /b 1
+          copy /Y WindowInjection\x64\Release\WindowInjection.dll ..\up\rustdesk\WindowInjection.dll || exit /b 1
       - name: Verify AOT symbols & package Windows portable zip + exe
         working-directory: up
         shell: bash
         run: |
+          test -f rustdesk/WindowInjection.dll
           grep -aq "DesktopBulkInputButton" rustdesk/data/app.so
           grep -aq "DesktopSessionSwitcherCapsule" rustdesk/data/app.so
+          grep -aq "PrivacyModePersistentBanner" rustdesk/data/app.so
           mkdir -p ../out
           ZIP="../out/rustdesk-bulk-${VERSION}-windows-x86_64-portable.zip"
           EXE="../out/rustdesk-bulk-${VERSION}-windows-x86_64.exe"
@@ -528,6 +548,9 @@ jobs:
             lib/main.dart \
             lib/common.dart \
             lib/common/widgets/dialog.dart \
+            lib/common/widgets/peer_card.dart \
+            lib/common/widgets/privacy_guard_logic.dart \
+            lib/common/widgets/privacy_guard_widgets.dart \
             lib/models/model.dart
       - name: Build RustDesk macOS Apple Silicon (arm64)
         working-directory: up
@@ -546,6 +569,7 @@ jobs:
           APP="./flutter/build/macos/Build/Products/Release/RustDesk.app"
           grep -aq "DesktopBulkInputButton" "$APP/Contents/Frameworks/App.framework/App"
           grep -aq "DesktopSessionSwitcherCapsule" "$APP/Contents/Frameworks/App.framework/App"
+          grep -aq "PrivacyModePersistentBanner" "$APP/Contents/Frameworks/App.framework/App"
           codesign --force --deep --sign - "$APP"
           mkdir -p ../out
           DMG="../out/rustdesk-bulk-${VERSION}-macos-aarch64.dmg"
