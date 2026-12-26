@@ -12,6 +12,10 @@ on:
         description: "Rebuild even if a release for this upstream+patch already exists"
         type: boolean
         default: false
+      macos_only:
+        description: "Build and verify only macOS DMG (runs test, bridge, and macos; skips Android, Windows, and Release publish)"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: [overlay/**, scripts/**, tests/**, PATCH_REV, .github/workflows/build.yml]
@@ -58,7 +62,7 @@ jobs:
           rev=$(cat patch/PATCH_REV)
           tag="rd-${ref}-bulk${rev}"
           skip=false
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then skip=true; fi
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ] && [ "${{ inputs.macos_only }}" != "true" ]; then skip=true; fi
           echo "ref=$ref sha=$sha tag=$tag skip=$skip"
           { echo ref=$ref; echo sha=$sha; echo tag=$tag; echo skip=$skip; echo version=${ref#v}; } >> $GITHUB_OUTPUT
       - name: Read toolchain versions from upstream workflows
@@ -185,6 +189,7 @@ jobs:
 
   android:
     needs: [prepare, bridge]
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -331,6 +336,7 @@ jobs:
 
   windows:
     needs: [prepare, bridge]
+    if: ${{ !inputs.macos_only }}
     runs-on: windows-2022
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -470,10 +476,33 @@ jobs:
   macos:
     needs: [prepare, bridge]
     runs-on: macos-15
+    outputs:
+      signed: ${{ steps.dmg_done.outputs.signed }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
     steps:
+      - name: Validate macOS signing configuration
+        # Workflow triggers on schedule, workflow_dispatch, and push to main (no pull_request trigger).
+        # Forks or environments without APPLE_CERTIFICATE fall back to ad-hoc signing.
+        env:
+          HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          HAS_CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          HAS_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          HAS_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_CERT" != "true" ]; then
+            echo "MACOS_SIGN_ENABLED=false" >> "$GITHUB_ENV"
+            echo "::notice::APPLE_CERTIFICATE not set; falling back to ad-hoc macOS signing."
+            exit 0
+          fi
+          if [ "$HAS_CERT_PASS" != "true" ] || [ "$HAS_API_KEY" != "true" ] || [ "$HAS_API_ISSUER" != "true" ] || [ "$HAS_API_PRIVATE_KEY" != "true" ]; then
+            echo "::error::APPLE_CERTIFICATE is set, so APPLE_CERTIFICATE_PASSWORD, APPLE_API_KEY, APPLE_API_ISSUER, and APPLE_API_PRIVATE_KEY must all be configured."
+            exit 1
+          fi
+          echo "MACOS_SIGN_ENABLED=true" >> "$GITHUB_ENV"
       - name: Export GHA cache env
         uses: actions/github-script@v6
         with:
@@ -563,20 +592,324 @@ jobs:
           sed -i "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*\.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/g" flutter/macos/Runner.xcodeproj/project.pbxproj
           export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
           ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
-      - name: Verify AOT symbols & package unsigned DMG (ad-hoc signed)
+      - name: Import macOS Developer ID certificate
+        if: env.MACOS_SIGN_ENABLED == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          CERT_PATH="$RUNNER_TEMP/rd-cert.p12"
+          KEYCHAIN="$RUNNER_TEMP/rd-signing.keychain-db"
+          KC_PASS="$(openssl rand -hex 24)"
+          trap 'rm -f "$CERT_PATH"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security import "$CERT_PATH" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN"
+          keychains=("$KEYCHAIN")
+          while IFS= read -r kc; do
+            [ -n "$kc" ] && keychains+=("$kc")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')
+          security list-keychains -d user -s "${keychains[@]}"
+          security default-keychain -s "$KEYCHAIN"
+          rm -f "$CERT_PATH"
+
+          IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN")"
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            if printf '%s\n' "$IDENTITIES" | grep -Fq "\"$APPLE_SIGNING_IDENTITY\"" || printf '%s\n' "$IDENTITIES" | grep -Eiq "^[[:space:]]*[0-9]+\) ${APPLE_SIGNING_IDENTITY} "; then
+              RESOLVED_ID="$APPLE_SIGNING_IDENTITY"
+            else
+              echo "::error::Configured APPLE_SIGNING_IDENTITY not found in imported keychain."
+              exit 1
+            fi
+          else
+            MATCHES="$(printf '%s\n' "$IDENTITIES" | sed -nE 's/^[[:space:]]*[0-9]+\) ([A-Fa-f0-9]{40}) "Developer ID Application:.*"$/\1/p')"
+            if [ -z "$MATCHES" ] || [ "$(printf '%s\n' "$MATCHES" | wc -l | tr -d ' ')" != "1" ]; then
+              echo "::error::Expected exactly one valid Developer ID Application identity in imported keychain."
+              exit 1
+            fi
+            RESOLVED_ID="$MATCHES"
+          fi
+          {
+            echo "MACOS_SIGN_IDENTITY=$RESOLVED_ID"
+            echo "MACOS_SIGN_KEYCHAIN=$KEYCHAIN"
+          } >> "$GITHUB_ENV"
+      - name: Verify AOT symbols and sign RustDesk.app
         working-directory: up
         run: |
+          set -euo pipefail
           APP="./flutter/build/macos/Build/Products/Release/RustDesk.app"
           grep -aq "DesktopBulkInputButton" "$APP/Contents/Frameworks/App.framework/App"
           grep -aq "DesktopSessionSwitcherCapsule" "$APP/Contents/Frameworks/App.framework/App"
           grep -aq "PrivacyModePersistentBanner" "$APP/Contents/Frameworks/App.framework/App"
-          codesign --force --deep --sign - "$APP"
+
+          codesign_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if codesign "$@"; then
+                return 0
+              fi
+              echo "codesign attempt $attempt failed; retrying..." >&2
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            return 1
+          }
+
+          if [ "${MACOS_SIGN_ENABLED:-false}" = "true" ]; then
+            SIGN_ARGS=(--force --timestamp --options runtime --keychain "$MACOS_SIGN_KEYCHAIN" --sign "$MACOS_SIGN_IDENTITY")
+            # Sign all nested Mach-O files inside Contents (excluding main executable)
+            while IFS= read -r -d '' bin; do
+              case "$bin" in
+                "$APP/Contents/MacOS/RustDesk") continue ;;
+              esac
+              if file -b "$bin" | grep -q 'Mach-O'; then
+                codesign_retry "${SIGN_ARGS[@]}" "$bin"
+              fi
+            done < <(find "$APP/Contents" -type f -print0)
+
+            # Sign nested .framework bundles depth-first
+            if [ -d "$APP/Contents/Frameworks" ]; then
+              while IFS= read -r -d '' fw; do
+                codesign_retry "${SIGN_ARGS[@]}" "$fw"
+              done < <(find "$APP/Contents/Frameworks" -depth -type d -name '*.framework' -print0)
+            fi
+
+            # Sign the outer app bundle with Release entitlements
+            codesign_retry "${SIGN_ARGS[@]}" --generate-entitlement-der \
+              --entitlements ./flutter/macos/Runner/Release.entitlements "$APP"
+
+            # Common post-sign verification: deep signature, Hardened Runtime flag, and audio-input entitlement
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            SIG_INFO="$(codesign -dvv "$APP" 2>&1)"
+            printf '%s\n' "$SIG_INFO"
+            printf '%s\n' "$SIG_INFO" | grep -Eq '^CodeDirectory .*flags=.*\(runtime\)'
+            printf '%s\n' "$SIG_INFO" | grep -Eq '^Authority=Developer ID Application:'
+            ACTUAL_ENT="$(codesign -d --entitlements :- "$APP" 2>/dev/null)"
+            AUDIO_INPUT="$(plutil -extract 'com\.apple\.security\.device\.audio-input' raw - <<<"$ACTUAL_ENT")"
+            if [ "$AUDIO_INPUT" != "true" ]; then
+              echo "::error::Missing com.apple.security.device.audio-input entitlement on signed RustDesk.app"
+              exit 1
+            fi
+          else
+            codesign --force --deep --sign - "$APP"
+          fi
+      - name: Notarize and staple RustDesk.app
+        if: env.MACOS_SIGN_ENABLED == 'true'
+        working-directory: up
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          APP="./flutter/build/macos/Build/Products/Release/RustDesk.app"
+          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          APP_ZIP="$RUNNER_TEMP/RustDesk-app.zip"
+          OUT_JSON="$RUNNER_TEMP/notary-app-out.json"
+          ERR_LOG="$RUNNER_TEMP/notary-app-err.log"
+          trap 'rm -f "$KEY_PATH" "$APP_ZIP" "$OUT_JSON" "$ERR_LOG"' EXIT
+          (
+            umask 077
+            python3 - "$KEY_PATH" <<'PY'
+          import base64, os, sys
+          raw = os.environ["APPLE_API_PRIVATE_KEY"].strip()
+          data = raw.encode("utf-8") if "BEGIN PRIVATE KEY" in raw else base64.b64decode("".join(raw.split()))
+          if not data.endswith(b"\n"):
+              data += b"\n"
+          with open(sys.argv[1], "wb") as f:
+              f.write(data)
+          os.chmod(sys.argv[1], 0o600)
+          PY
+          )
+          unset APPLE_API_PRIVATE_KEY
+
+          ditto -c -k --keepParent "$APP" "$APP_ZIP"
+          SUBMIT_RC=1
+          for ATTEMPT in 1 2 3; do
+            : > "$OUT_JSON"
+            : > "$ERR_LOG"
+            set +e
+            xcrun notarytool submit "$APP_ZIP" \
+              --key "$KEY_PATH" \
+              --key-id "$APPLE_API_KEY" \
+              --issuer "$APPLE_API_ISSUER" \
+              --wait --timeout 15m --output-format json > "$OUT_JSON" 2> "$ERR_LOG"
+            SUBMIT_RC=$?
+            set -e
+            cat "$OUT_JSON"
+            [ -s "$ERR_LOG" ] && cat "$ERR_LOG" >&2
+            if [ "$SUBMIT_RC" -eq 0 ]; then
+              break
+            fi
+            if python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('id') else 1)" "$OUT_JSON" 2>/dev/null; then
+              break
+            fi
+            if grep -Eiq 'HTTP[[:space:]]*401|status code 401|unauthorized|invalid credentials|authentication' "$ERR_LOG"; then
+              break
+            fi
+            echo "Notary app submission attempt $ATTEMPT failed (rc=$SUBMIT_RC)" >&2
+            [ "$ATTEMPT" -lt 3 ] && sleep $((ATTEMPT * 15))
+          done
+
+          STATUS_LINE="$(python3 - "$OUT_JSON" <<'PY' || true
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1], encoding="utf-8"))
+              print(f"{d.get('status', '')}\t{d.get('id', '')}")
+          except Exception:
+              pass
+          PY
+          )"
+          IFS=$'\t' read -r STATUS SUBMISSION_ID <<< "$STATUS_LINE"
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Apple notarization of RustDesk.app failed with status: ${STATUS:-unknown} (rc=$SUBMIT_RC)"
+            if [ -n "$SUBMISSION_ID" ]; then
+              xcrun notarytool log "$SUBMISSION_ID" \
+                --key "$KEY_PATH" \
+                --key-id "$APPLE_API_KEY" \
+                --issuer "$APPLE_API_ISSUER" || true
+            fi
+            exit 1
+          fi
+          rm -f "$KEY_PATH"
+
+          STAPLED=false
+          for DELAY in 0 10 20 30 30; do
+            [ "$DELAY" -gt 0 ] && sleep "$DELAY"
+            if xcrun stapler staple "$APP"; then
+              STAPLED=true
+              break
+            fi
+          done
+          [ "$STAPLED" = "true" ] || { echo "::error::Failed to staple RustDesk.app"; exit 1; }
+          xcrun stapler validate "$APP"
+          spctl -a -vvv -t exec "$APP"
+      - name: Package and sign DMG
+        working-directory: up
+        run: |
+          set -euo pipefail
+          APP="./flutter/build/macos/Build/Products/Release/RustDesk.app"
           mkdir -p ../out
           DMG="../out/rustdesk-bulk-${VERSION}-macos-aarch64.dmg"
           CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
           sed -i '' 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG" || true
           create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "$DMG" "$APP"
+          if [ "${MACOS_SIGN_ENABLED:-false}" = "true" ]; then
+            for ATTEMPT in 1 2 3; do
+              if codesign --force --timestamp --keychain "$MACOS_SIGN_KEYCHAIN" --sign "$MACOS_SIGN_IDENTITY" "$DMG"; then
+                break
+              fi
+              [ "$ATTEMPT" -lt 3 ] && sleep $((ATTEMPT * 5)) || exit 1
+            done
+            codesign --verify --strict --verbose=2 "$DMG"
+          fi
+      - name: Notarize, staple, and checksum DMG
+        id: dmg_done
+        working-directory: up
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          DMG="../out/rustdesk-bulk-${VERSION}-macos-aarch64.dmg"
+          if [ "${MACOS_SIGN_ENABLED:-false}" = "true" ]; then
+            KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            OUT_JSON="$RUNNER_TEMP/notary-dmg-out.json"
+            ERR_LOG="$RUNNER_TEMP/notary-dmg-err.log"
+            trap 'rm -f "$KEY_PATH" "$OUT_JSON" "$ERR_LOG"' EXIT
+            (
+              umask 077
+              python3 - "$KEY_PATH" <<'PY'
+          import base64, os, sys
+          raw = os.environ["APPLE_API_PRIVATE_KEY"].strip()
+          data = raw.encode("utf-8") if "BEGIN PRIVATE KEY" in raw else base64.b64decode("".join(raw.split()))
+          if not data.endswith(b"\n"):
+              data += b"\n"
+          with open(sys.argv[1], "wb") as f:
+              f.write(data)
+          os.chmod(sys.argv[1], 0o600)
+          PY
+            )
+            unset APPLE_API_PRIVATE_KEY
+
+            SUBMIT_RC=1
+            for ATTEMPT in 1 2 3; do
+              : > "$OUT_JSON"
+              : > "$ERR_LOG"
+              set +e
+              xcrun notarytool submit "$DMG" \
+                --key "$KEY_PATH" \
+                --key-id "$APPLE_API_KEY" \
+                --issuer "$APPLE_API_ISSUER" \
+                --wait --timeout 15m --output-format json > "$OUT_JSON" 2> "$ERR_LOG"
+              SUBMIT_RC=$?
+              set -e
+              cat "$OUT_JSON"
+              [ -s "$ERR_LOG" ] && cat "$ERR_LOG" >&2
+              if [ "$SUBMIT_RC" -eq 0 ]; then
+                break
+              fi
+              if python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('id') else 1)" "$OUT_JSON" 2>/dev/null; then
+                break
+              fi
+              if grep -Eiq 'HTTP[[:space:]]*401|status code 401|unauthorized|invalid credentials|authentication' "$ERR_LOG"; then
+                break
+              fi
+              echo "Notary DMG submission attempt $ATTEMPT failed (rc=$SUBMIT_RC)" >&2
+              [ "$ATTEMPT" -lt 3 ] && sleep $((ATTEMPT * 15))
+            done
+
+            STATUS_LINE="$(python3 - "$OUT_JSON" <<'PY' || true
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1], encoding="utf-8"))
+              print(f"{d.get('status', '')}\t{d.get('id', '')}")
+          except Exception:
+              pass
+          PY
+          )"
+            IFS=$'\t' read -r STATUS SUBMISSION_ID <<< "$STATUS_LINE"
+            if [ "$STATUS" != "Accepted" ]; then
+              echo "::error::Apple notarization of DMG failed with status: ${STATUS:-unknown} (rc=$SUBMIT_RC)"
+              if [ -n "$SUBMISSION_ID" ]; then
+                xcrun notarytool log "$SUBMISSION_ID" \
+                  --key "$KEY_PATH" \
+                  --key-id "$APPLE_API_KEY" \
+                  --issuer "$APPLE_API_ISSUER" || true
+              fi
+              exit 1
+            fi
+            rm -f "$KEY_PATH"
+
+            STAPLED=false
+            for DELAY in 0 10 20 30 30; do
+              [ "$DELAY" -gt 0 ] && sleep "$DELAY"
+              if xcrun stapler staple "$DMG"; then
+                STAPLED=true
+                break
+              fi
+            done
+            [ "$STAPLED" = "true" ] || { echo "::error::Failed to staple DMG"; exit 1; }
+            xcrun stapler validate "$DMG"
+            spctl -a -t open --context context:primary-signature -vv "$DMG"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
           (cd ../out && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+      - name: Clean up temporary signing credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/rd-cert.p12"
+          if [ -f "$RUNNER_TEMP/rd-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/rd-signing.keychain-db" 2>/dev/null || true
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: macos-aarch64
@@ -584,6 +917,7 @@ jobs:
 
   release:
     needs: [prepare, android, windows, macos]
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -595,15 +929,21 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          MACOS_SIGNED: ${{ needs.macos.outputs.signed }}
         run: |
           T=${{ needs.prepare.outputs.tag }}
           gh release delete "$T" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
+          if [ "$MACOS_SIGNED" = "true" ]; then
+            MACOS_NOTE='- **macOS (Apple Silicon arm64)**: Developer ID signed, Apple-notarized & stapled `.dmg` (drag `RustDesk.app` to Applications and launch directly).'
+          else
+            MACOS_NOTE='- **macOS (Apple Silicon arm64)**: Unsigned / ad-hoc signed `.dmg`. After dragging `RustDesk.app` to Applications, run `xattr -cr /Applications/RustDesk.app` once before launching.'
+          fi
           cat > release_notes.md <<EOF
           Upstream rustdesk/rustdesk @ ${{ needs.prepare.outputs.sha }} + bulk-input, floating session switcher & low-latency perf overlay ($(date +%F)).
 
           - **Android (arm64)**: Signed APK (\`com.carriez.flutter_hbb.bulk\`, coexists with official app).
           - **Windows (x64)**: Unsigned portable \`.exe\` and \`.zip\` (click *More info -> Run anyway* on SmartScreen).
-          - **macOS (Apple Silicon arm64)**: Unsigned / ad-hoc signed \`.dmg\`. After dragging \`RustDesk.app\` to Applications, run \`xattr -cr /Applications/RustDesk.app\` once before launching.
+          ${MACOS_NOTE}
           EOF
           sed -i 's/^          //' release_notes.md
           gh release create "$T" out/* -R "$GITHUB_REPOSITORY" \
