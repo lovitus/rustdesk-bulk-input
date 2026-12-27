@@ -892,6 +892,10 @@ if '/*multi_session_floating_layer*/' not in s:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            if (_showEdit) {{
+                                              setState(() => _showEdit = false);
+                                            }}
+                                            _mobileFocusNode.unfocus();
                                           }},
                                         ),
                                         SessionSwitcherCapsule(
@@ -901,6 +905,10 @@ if '/*multi_session_floating_layer*/' not in s:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            if (_showEdit) {{
+                                              setState(() => _showEdit = false);
+                                            }}
+                                            _mobileFocusNode.unfocus();
                                           }},
                                         ),
                                       ],

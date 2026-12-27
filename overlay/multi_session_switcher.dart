@@ -934,7 +934,6 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
       {bool focusNew = false}) async {
     if (bulkInputActive) return;
     final navigator = Navigator.of(context, rootNavigator: true);
-    final kbWasVisible = View.of(context).viewInsets.bottom > 0;
 
     // Trigger peer list refreshes so Recent / Favorites / LAN are populated.
     bind.mainLoadRecentPeers();
@@ -958,9 +957,14 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
         ),
       );
     } finally {
+      FocusManager.instance.primaryFocus?.unfocus();
+      try {
+        await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      } catch (_) {}
       bulkInputActive = false;
-      if (_mgr.hasForegroundSession && !kbWasVisible && isAndroid) {
+      if (_mgr.hasForegroundSession && isAndroid) {
         gFFI.invokeMethod('enable_soft_keyboard', false);
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       }
     }
   }

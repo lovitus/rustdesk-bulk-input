@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -371,13 +374,12 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     final ffi = widget.ffi;
     final owner = ModalRoute.of(context);
     final navigator = Navigator.of(context, rootNavigator: true);
-    // View.of: the Scaffold body's MediaQuery has the keyboard inset removed.
-    final kbWasVisible = View.of(context).viewInsets.bottom > 0;
     final c = TextEditingController(text: _draft);
     void saveDraft() => _draft = c.text;
     c.addListener(saveDraft);
     final focus = FocusNode();
     var generation = 0;
+    var disposed = false;
     String? error;
     var sendToAll = false;
     var initialShowScheduled = false;
@@ -385,16 +387,32 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     late final DialogRoute<void> route;
 
     Future<void> showKeyboard() async {
-      if (!route.isCurrent) return;
+      if (disposed || !route.isCurrent) return;
       final request = ++generation;
       await ffi.invokeMethod('enable_soft_keyboard', true);
-      if (request != generation || !route.isCurrent) return;
+      if (disposed || request != generation || !route.isCurrent) return;
       // EditableText opens/shows its own text-input connection (focus + IME).
       final st = focus.context?.findAncestorStateOfType<EditableTextState>();
       if (st != null) {
         st.requestKeyboard();
       } else {
         focus.requestFocus();
+      }
+    }
+
+    Future<void> hideKeyboardNow({bool disableWindowIme = false}) async {
+      ++generation; // cancel any pending showKeyboard()
+      if (!disposed) {
+        focus.unfocus();
+      }
+      FocusManager.instance.primaryFocus?.unfocus();
+      try {
+        await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      } catch (_) {}
+      if (disableWindowIme && isAndroid) {
+        try {
+          await ffi.invokeMethod('enable_soft_keyboard', false);
+        } catch (_) {}
       }
     }
 
@@ -475,10 +493,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
                   IconButton(
                     icon: const Icon(Icons.keyboard_hide),
                     tooltip: 'Hide keyboard',
-                    onPressed: () {
-                      ++generation; // cancel any pending show
-                      focus.unfocus();
-                    },
+                    onPressed: () => hideKeyboardNow(),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -658,18 +673,31 @@ class _BulkInputButtonState extends State<BulkInputButton> {
       // cancel upstream timers that would re-take focus / hide the keyboard
       widget.onAcquireKeyboard();
       navigator.push<void>(route); // its future may never complete on forced removal
+      // Trigger keyboard collapse immediately as soon as the dialog starts
+      // dismissing (including tapping the blank scrim outside the dialog),
+      // instead of waiting for the exit animation or leaving Android IME open.
+      unawaited(route.popped.whenComplete(() {
+        final stillForeground =
+            MobileSessionManager.instance.isForegroundSession(ffi.sessionId);
+        unawaited(hideKeyboardNow(
+          disableWindowIme: stillForeground && _sessionAlive(ffi, owner),
+        ));
+      }));
       // controller/focus node are still used by the exit animation until now
       await route.completed;
     } finally {
       _activeSubmitCallback = null;
       ++generation;
+      final stillForeground =
+          MobileSessionManager.instance.isForegroundSession(ffi.sessionId);
+      final returnToRemote = stillForeground && _sessionAlive(ffi, owner);
+      await hideKeyboardNow(disableWindowIme: returnToRemote);
+      disposed = true;
       c.dispose();
       focus.dispose();
       bulkInputActive = false;
-      final stillForeground =
-          MobileSessionManager.instance.isForegroundSession(ffi.sessionId);
-      if (!kbWasVisible && stillForeground && _sessionAlive(ffi, owner)) {
-        ffi.invokeMethod('enable_soft_keyboard', false);
+      if (returnToRemote && isAndroid) {
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       }
     }
   }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -123,6 +124,15 @@ class PeerSecurityPrefsStore extends ChangeNotifier {
     final cur = _cache[peerId] ?? const PeerSecurityFlags();
     _cache[peerId] = cur.copyWith(lockAfterEnd: enabled);
     notifyListeners();
+  }
+
+  /// Drops cached flags for [peerId] (e.g. after a session closes where the
+  /// user may have toggled lock-after-session-end in the in-session toolbar)
+  /// so device-list badges reload fresh values.
+  void invalidate(String peerId) {
+    if (peerId.isEmpty) return;
+    _cache.remove(peerId);
+    unawaited(load(peerId));
   }
 
   @visibleForTesting
@@ -267,6 +277,12 @@ class PrivacyAlertController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  void _clearSharedPrivacyState(String peerId) {
+    try {
+      PrivacyModeState.find(peerId).value = '';
+    } catch (_) {}
+  }
+
   void _cancelTimer(String peerId) {
     _timers.remove(peerId)?.cancel();
   }
@@ -290,6 +306,11 @@ class PrivacyAlertController extends ChangeNotifier {
 
     switch (event.type) {
       case PrivacyAlertEventType.requested:
+        // Avoid stale PeerConfig.privacy_mode from a previous session making
+        // the toolbar claim privacy mode is ON before the server confirms.
+        if (!prev.isActive) {
+          _clearSharedPrivacyState(peerId);
+        }
         _armTimeout(peerId);
         break;
       case PrivacyAlertEventType.succeeded:
@@ -298,12 +319,16 @@ class PrivacyAlertController extends ChangeNotifier {
         break;
       case PrivacyAlertEventType.turnedOffByUser:
         _cancelTimer(peerId);
-        _emitToast('已退出隐私屏');
+        _clearSharedPrivacyState(peerId);
+        if (prev.isActive) {
+          _emitToast('已退出隐私屏');
+        }
         break;
       case PrivacyAlertEventType.failed:
       case PrivacyAlertEventType.exitedUnexpectedly:
       case PrivacyAlertEventType.timedOut:
         _cancelTimer(peerId);
+        _clearSharedPrivacyState(peerId);
         break;
       case PrivacyAlertEventType.dismissBanner:
       case PrivacyAlertEventType.reopenBanner:
@@ -465,13 +490,14 @@ class _PrivacyModePersistentBannerState
         isUnexpectedExit ? '警告：隐私屏已意外退出（远端屏幕当前可见）' : '警告：隐私屏未生效（远端屏幕当前可见）';
 
     return Positioned(
-      top: 0,
+      top: isDesktop ? 42 : 0,
       left: 10,
       right: 10,
       child: SafeArea(
+        top: !isDesktop,
         bottom: false,
         child: Padding(
-          padding: const EdgeInsets.only(top: 6),
+          padding: EdgeInsets.only(top: isDesktop ? 0 : 6),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 680),

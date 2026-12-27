@@ -243,9 +243,10 @@ def patch_model_dart(up: Path) -> None:
     closed = true;""",
         """  Future<void> close({bool closeSession = true}) async {
     closed = true;
-    PrivacyAlertController.instance.clear(id);""",
+    PrivacyAlertController.instance.clear(id);
+    PeerSecurityPrefsStore.instance.invalidate(id);""",
         'model.dart FFI.close clear privacy alert',
-        marker='PrivacyAlertController.instance.clear(id);',
+        marker='PeerSecurityPrefsStore.instance.invalidate(id);',
     )
 
     write_utf8(p, s)
@@ -273,6 +274,10 @@ def patch_mobile_remote_page_dart(up: Path) -> None:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            if (_showEdit) {
+                                              setState(() => _showEdit = false);
+                                            }
+                                            _mobileFocusNode.unfocus();
                                           },
                                         ),
                                       ],""",
@@ -283,6 +288,10 @@ def patch_mobile_remote_page_dart(up: Path) -> None:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            if (_showEdit) {
+                                              setState(() => _showEdit = false);
+                                            }
+                                            _mobileFocusNode.unfocus();
                                           },
                                         ),
                                         PrivacyModePersistentBanner(
@@ -291,6 +300,57 @@ def patch_mobile_remote_page_dart(up: Path) -> None:
                                         ),
                                       ],""",
         'mobile remote_page.dart mount PrivacyModePersistentBanner',
+        marker='PrivacyModePersistentBanner(',
+    )
+
+    write_utf8(p, s)
+
+
+def patch_desktop_remote_page_dart(up: Path) -> None:
+    p = up / 'flutter/lib/desktop/pages/remote_page.dart'
+    s = read_utf8(p)
+
+    s = patch_once(
+        s,
+        "import '../../common/widgets/toolbar.dart';\n",
+        "import '../../common/widgets/toolbar.dart';\n"
+        "import '../../common/widgets/privacy_guard_widgets.dart';\n",
+        'desktop remote_page.dart privacy_guard_widgets import',
+        marker="import '../../common/widgets/privacy_guard_widgets.dart';",
+    )
+
+    # Mount PrivacyModePersistentBanner directly in the RemotePage Stack OUTSIDE
+    # the relativeMouseMode Offstage gate so security warnings remain visible
+    # even during relative mouse mode.
+    s = patch_once(
+        s,
+        """              Obx(() => _ffi.inputModel.relativeMouseMode.value
+                  ? const Offstage()
+                  : DesktopFloatingOverlayLayer(
+                      id: widget.id,
+                      ffi: _ffi,
+                      tabController: widget.tabController,
+                      isRemoteFocused: () => _rawKeyFocusNode.hasPrimaryFocus,
+                      onBeginLocalInput: _beginBulkLocalInput,
+                      onEndLocalInput: _endBulkLocalInput,
+                    )),
+            ],""",
+        """              Obx(() => _ffi.inputModel.relativeMouseMode.value
+                  ? const Offstage()
+                  : DesktopFloatingOverlayLayer(
+                      id: widget.id,
+                      ffi: _ffi,
+                      tabController: widget.tabController,
+                      isRemoteFocused: () => _rawKeyFocusNode.hasPrimaryFocus,
+                      onBeginLocalInput: _beginBulkLocalInput,
+                      onEndLocalInput: _endBulkLocalInput,
+                    )),
+              PrivacyModePersistentBanner(
+                peerId: widget.id,
+                ffi: _ffi,
+              ),
+            ],""",
+        'desktop remote_page.dart mount PrivacyModePersistentBanner',
         marker='PrivacyModePersistentBanner(',
     )
 
@@ -467,7 +527,7 @@ def patch_client_io_loop_rs(up: Path) -> None:
     p = up / 'src/client/io_loop.rs'
     s = read_utf8(p)
 
-    # 1. Add tracking fields to Remote<T>
+    # 1. Add tracking fields to Remote<T> and supported_privacy_mode_impls to ParsedPeerInfo
     s = patch_once(
         s,
         "    trusted_device: crate::trusted_devices::client::Session,\n}",
@@ -480,6 +540,16 @@ def patch_client_io_loop_rs(up: Path) -> None:
 
     s = patch_once(
         s,
+        "    support_view_camera: bool,\n    support_terminal: bool,\n}",
+        "    support_view_camera: bool,\n"
+        "    support_terminal: bool,\n"
+        "    supported_privacy_mode_impls: Vec<String>,\n}",
+        'io_loop.rs ParsedPeerInfo supported_privacy_mode_impls field',
+        marker='supported_privacy_mode_impls: Vec<String>,',
+    )
+
+    s = patch_once(
+        s,
         "            trusted_device: Default::default(),\n        }",
         "            trusted_device: Default::default(),\n"
         "            privacy_auto_pending: false,\n"
@@ -488,8 +558,59 @@ def patch_client_io_loop_rs(up: Path) -> None:
         marker='privacy_auto_pending: false,',
     )
 
+    # 1b. Parse peer's advertised supported_privacy_mode_impl list in set_peer_info
+    #     so auto-privacy sends the concrete default impl_key (e.g.
+    #     privacy_mode_impl_exclude_from_capture / privacy_mode_impl_macos) instead
+    #     of "", preventing toolbar checkbox desync on Windows 10 2004+ and macOS.
+    s = patch_once(
+        s,
+        """    fn set_peer_info(&mut self, pi: &PeerInfo) {
+        self.last_auto_fps = None;
+        self.peer_info.platform = pi.platform.clone();""",
+        """    fn set_peer_info(&mut self, pi: &PeerInfo) {
+        self.last_auto_fps = None;
+        self.peer_info.platform = pi.platform.clone();
+        self.peer_info.supported_privacy_mode_impls.clear();""",
+        'io_loop.rs set_peer_info clear supported_privacy_mode_impls',
+        marker='self.peer_info.supported_privacy_mode_impls.clear();',
+    )
+
+    s = patch_once(
+        s,
+        """            self.peer_info.support_view_camera = platform_additions
+                .get("support_view_camera")
+                .map(|v| v.as_bool())
+                .flatten()
+                .unwrap_or(false);
+        }
+    }""",
+        """            self.peer_info.support_view_camera = platform_additions
+                .get("support_view_camera")
+                .map(|v| v.as_bool())
+                .flatten()
+                .unwrap_or(false);
+            self.peer_info.supported_privacy_mode_impls = platform_additions
+                .get("supported_privacy_mode_impl")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.as_array()
+                                .and_then(|pair| pair.first())
+                                .and_then(|k| k.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+    }""",
+        'io_loop.rs set_peer_info parse supported_privacy_mode_impl',
+        marker='self.peer_info.supported_privacy_mode_impls = platform_additions',
+    )
+
     # 2. Update send_toggle_privacy_mode_msg to check per-peer auto-privacy-mode,
-    #    validate support/view-only, and push requested/failed alerts.
+    #    validate support/view-only, resolve concrete impl_key, and push alerts.
     s = patch_once(
         s,
         """    async fn send_toggle_privacy_mode_msg(&self, peer: &mut Stream) {
@@ -548,14 +669,24 @@ def patch_client_io_loop_rs(up: Path) -> None:
             self.handler.privacy_mode_alert("failed", "Unsupported", true);
             return;
         }
-        let effective_impl_key =
-            if impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
-                && !self.peer_info.is_support_virtual_display()
+        let supported_impls = &self.peer_info.supported_privacy_mode_impls;
+        let impl_unsupported_vd =
+            impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+                && !self.peer_info.is_support_virtual_display();
+        let effective_impl_key = if !supported_impls.is_empty() {
+            if !impl_key.is_empty()
+                && !impl_unsupported_vd
+                && supported_impls.iter().any(|k| k == &impl_key)
             {
-                String::new()
-            } else {
                 impl_key
-            };
+            } else {
+                supported_impls[0].clone()
+            }
+        } else if impl_unsupported_vd {
+            String::new()
+        } else {
+            impl_key
+        };
         self.privacy_auto_pending = true;
         self.handler.privacy_mode_alert("requested", "", true);
         let mut misc = Misc::new();
@@ -569,7 +700,7 @@ def patch_client_io_loop_rs(up: Path) -> None:
         allow_err!(peer.send(&msg_out).await);
     }""",
         'io_loop.rs send_toggle_privacy_mode_msg auto-privacy + alerts',
-        marker='let auto_opt = lc.get_option("auto-privacy-mode");',
+        marker='let supported_impls = &self.peer_info.supported_privacy_mode_impls;',
     )
 
     # 3. Update handle_back_msg_privacy_mode to push persistent alert events
@@ -731,27 +862,57 @@ def patch_client_io_loop_rs(up: Path) -> None:
     write_utf8(p, s)
 
 
+def patch_server_connection_rs(up: Path) -> None:
+    p = up / 'src/server/connection.rs'
+    s = read_utf8(p)
+
+    # Mirror upstream macOS #15875 on Windows: tear down privacy mode (ZBID_ABOVELOCK_UX
+    # blackout window + low-level input hooks) BEFORE lock_screen().await so LockWorkStation
+    # does not race with privacy teardown on clean disconnect / timeout.
+    s = patch_once(
+        s,
+        """            #[cfg(target_os = "macos")]
+            privacy_mode::macos::turn_off_before_lock(self.inner.id());
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            lock_screen().await;""",
+        """            #[cfg(target_os = "macos")]
+            privacy_mode::macos::turn_off_before_lock(self.inner.id());
+            #[cfg(windows)]
+            if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
+                let _ = Self::turn_off_privacy_to_msg(self.inner.id(), String::new());
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            lock_screen().await;""",
+        'server connection.rs turn off Windows privacy mode before lock_screen',
+        marker='if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {',
+    )
+
+    write_utf8(p, s)
+
+
 def patch_win_input_rs(up: Path) -> None:
     p = up / 'src/privacy_mode/win_input.rs'
     s = read_utf8(p)
 
-    # Allow software-injected keyboard events (LLKHF_INJECTED) so local AI tools
-    # using SendInput/keybd_event keep working while physical keyboards stay blocked.
+    # Allow software-injected keyboard events (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED=0x2)
+    # so local AI tools using SendInput/keybd_event keep working while physical keyboards
+    # stay blocked. (0x0000_0002 literal avoids missing winapi 0.3 constant.)
     s = patch_once(
         s,
         """    unsafe {
         if (*ks).dwExtraInfo != enigo::ENIGO_INPUT_EXTRA_VALUE {
             // Disable alt key. Alt + Tab will switch windows.""",
         """    unsafe {
-        let is_injected = ((*ks).flags & LLKHF_INJECTED) != 0;
+        let is_injected = ((*ks).flags & (LLKHF_INJECTED | 0x0000_0002)) != 0;
         if (*ks).dwExtraInfo != enigo::ENIGO_INPUT_EXTRA_VALUE && !is_injected {
             // Disable alt key. Alt + Tab will switch windows.""",
         'win_input.rs keyboard allow LLKHF_INJECTED',
-        marker='let is_injected = ((*ks).flags & LLKHF_INJECTED) != 0;',
+        marker='let is_injected = ((*ks).flags & (LLKHF_INJECTED | 0x0000_0002)) != 0;',
     )
 
     # Fix upstream PMOUSEHOOKSTRUCT cast -> PMSLLHOOKSTRUCT and allow software-injected
-    # mouse events (LLMHF_INJECTED) while still blocking physical mice.
+    # mouse events (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED=0x2) while still blocking
+    # physical mice.
     s = patch_once(
         s,
         """    let ms = l_param as PMOUSEHOOKSTRUCT;
@@ -762,13 +923,13 @@ def patch_win_input_rs(up: Path) -> None:
     }""",
         """    let ms = l_param as PMSLLHOOKSTRUCT;
     unsafe {
-        let is_injected = ((*ms).flags & LLMHF_INJECTED) != 0;
+        let is_injected = ((*ms).flags & (LLMHF_INJECTED | 0x0000_0002)) != 0;
         if (*ms).dwExtraInfo != enigo::ENIGO_INPUT_EXTRA_VALUE && !is_injected {
             return 1;
         }
     }""",
         'win_input.rs mouse PMSLLHOOKSTRUCT + allow LLMHF_INJECTED',
-        marker='let is_injected = ((*ms).flags & LLMHF_INJECTED) != 0;',
+        marker='let is_injected = ((*ms).flags & (LLMHF_INJECTED | 0x0000_0002)) != 0;',
     )
 
     write_utf8(p, s)
@@ -817,10 +978,12 @@ def apply_privacy_patches(up: Path) -> None:
     patch_peer_card_dart(up)
     patch_model_dart(up)
     patch_mobile_remote_page_dart(up)
+    patch_desktop_remote_page_dart(up)
     patch_ui_interface_rs(up)
     patch_hbb_config_rs(up)
     patch_ui_session_interface_rs(up)
     patch_flutter_rs(up)
     patch_client_io_loop_rs(up)
+    patch_server_connection_rs(up)
     patch_win_input_rs(up)
     patch_macos_mm(up)

@@ -110,10 +110,6 @@ class DesktopFloatingOverlayLayer extends StatelessWidget {
               onBeginLocalInput: onBeginLocalInput,
               onEndLocalInput: onEndLocalInput,
             ),
-            PrivacyModePersistentBanner(
-              peerId: id,
-              ffi: ffi,
-            ),
           ],
         );
       },
