@@ -839,6 +839,7 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
               return;
             }
             BulkInputHistoryStore.instance.record(text);
+            c.removeListener(saveDraft);
             _draft = '';
             close();
             unawaited(_sendAfterSettle(targets, text, fromHotkey: fromHotkey));

@@ -515,12 +515,14 @@ class SessionBlockableOverlay extends StatefulWidget {
   final BlockableOverlayState state;
   final Widget underlying;
   final List<OverlayEntry>? upperLayer;
+  final WidgetBuilder? upperLayerBuilder;
 
   const SessionBlockableOverlay({
     Key? key,
     required this.state,
     required this.underlying,
     this.upperLayer,
+    this.upperLayerBuilder,
   }) : super(key: key);
 
   @override
@@ -547,9 +549,17 @@ class _SessionBlockableOverlayState extends State<SessionBlockableOverlay> {
     ),
   );
 
+  late final OverlayEntry? _upperLayerEntry = widget.upperLayerBuilder == null
+      ? null
+      : OverlayEntry(
+          builder: (ctx) =>
+              widget.upperLayerBuilder?.call(ctx) ?? const SizedBox.shrink(),
+        );
+
   late final List<OverlayEntry> _initialEntries = [
     _underlyingEntry,
     _middleBlockEntry,
+    if (_upperLayerEntry != null) _upperLayerEntry!,
     if (widget.upperLayer != null) ...widget.upperLayer!,
   ];
 
@@ -557,16 +567,23 @@ class _SessionBlockableOverlayState extends State<SessionBlockableOverlay> {
   void didUpdateWidget(SessionBlockableOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
     _underlyingEntry.markNeedsBuild();
+    _upperLayerEntry?.markNeedsBuild();
+  }
+
+  void _disposeEntry(OverlayEntry entry) {
+    if (entry.mounted) {
+      entry.remove();
+    }
+    entry.dispose();
   }
 
   @override
   void dispose() {
-    _underlyingEntry
-      ..remove()
-      ..dispose();
-    _middleBlockEntry
-      ..remove()
-      ..dispose();
+    _disposeEntry(_underlyingEntry);
+    _disposeEntry(_middleBlockEntry);
+    if (_upperLayerEntry != null) {
+      _disposeEntry(_upperLayerEntry!);
+    }
     super.dispose();
   }
 
@@ -941,10 +958,20 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
     bind.mainLoadLanPeers();
 
     bulkInputActive = true;
-    widget.onAcquireKeyboard();
-    await gFFI.invokeMethod('enable_soft_keyboard', true);
-
     try {
+      widget.onAcquireKeyboard();
+      if (isAndroid) {
+        try {
+          await gFFI.invokeMethod('enable_soft_keyboard', true);
+        } catch (_) {}
+        unawaited(
+          SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.manual,
+            overlays: SystemUiOverlay.values,
+          ).catchError((_) {}),
+        );
+      }
+      if (!mounted || !navigator.mounted) return;
       await showModalBottomSheet<void>(
         context: navigator.context,
         isScrollControlled: true,
@@ -961,10 +988,18 @@ class _SessionSwitcherCapsuleState extends State<SessionSwitcherCapsule> {
       try {
         await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
       } catch (_) {}
+      final returnToRemote = _mgr.hasForegroundSession && isAndroid;
+      if (returnToRemote) {
+        try {
+          await gFFI.invokeMethod('enable_soft_keyboard', false);
+        } catch (_) {}
+      }
       bulkInputActive = false;
-      if (_mgr.hasForegroundSession && isAndroid) {
-        gFFI.invokeMethod('enable_soft_keyboard', false);
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+      if (returnToRemote) {
+        unawaited(
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: [])
+              .catchError((_) {}),
+        );
       }
     }
   }
@@ -982,6 +1017,7 @@ class _SessionSwitcherSheetState extends State<_SessionSwitcherSheet> {
   final MobileSessionManager _mgr = MobileSessionManager.instance;
   final TextEditingController _idCtrl = TextEditingController();
   final FocusNode _idFocus = FocusNode();
+  Timer? _initialFocusTimer;
   int _peerSourceTab = 0; // 0: Recent, 1: Favorites, 2: AddressBook, 3: LAN
   String _filter = '';
 
@@ -999,13 +1035,25 @@ class _SessionSwitcherSheetState extends State<_SessionSwitcherSheet> {
     });
     if (widget.initialFocusIdField) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _idFocus.requestFocus();
+        if (!mounted) return;
+        if (isAndroid) {
+          // Wait for bottom-sheet entrance + Android relayoutWindow() from
+          // clearFlags(FLAG_ALT_FOCUSABLE_IM) so IMMS does not collapse IME.
+          _initialFocusTimer = Timer(const Duration(milliseconds: 220), () {
+            _initialFocusTimer = null;
+            if (mounted) _idFocus.requestFocus();
+          });
+        } else {
+          _idFocus.requestFocus();
+        }
       });
     }
   }
 
   @override
   void dispose() {
+    _initialFocusTimer?.cancel();
+    _initialFocusTimer = null;
     _mgr.removeListener(_onUpdate);
     PrivacyAlertController.instance.removeListener(_onUpdate);
     gFFI.recentPeersModel.removeListener(_onUpdate);

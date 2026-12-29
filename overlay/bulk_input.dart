@@ -380,16 +380,32 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     final focus = FocusNode();
     var generation = 0;
     var disposed = false;
+    var imeWindowEnabled = false;
+    Timer? initialShowTimer;
     String? error;
     var sendToAll = false;
     var initialShowScheduled = false;
     BulkInputHistoryStore.instance.refresh();
     late final DialogRoute<void> route;
 
-    Future<void> showKeyboard() async {
+    Future<void> showKeyboard({bool allowForceEnable = true}) async {
       if (disposed || !route.isCurrent) return;
       final request = ++generation;
-      await ffi.invokeMethod('enable_soft_keyboard', true);
+      if (allowForceEnable && (!imeWindowEnabled || !isAndroid)) {
+        var clearedAndroidFlag = false;
+        try {
+          await ffi.invokeMethod('enable_soft_keyboard', true);
+          if (isAndroid) {
+            imeWindowEnabled = true;
+            clearedAndroidFlag = true;
+          }
+        } catch (_) {}
+        if (clearedAndroidFlag) {
+          // Let Android ViewRootImpl.relayoutWindow() commit the flag change
+          // before TextInput.show fires.
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        }
+      }
       if (disposed || request != generation || !route.isCurrent) return;
       // EditableText opens/shows its own text-input connection (focus + IME).
       final st = focus.context?.findAncestorStateOfType<EditableTextState>();
@@ -401,6 +417,8 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     }
 
     Future<void> hideKeyboardNow({bool disableWindowIme = false}) async {
+      initialShowTimer?.cancel();
+      initialShowTimer = null;
       ++generation; // cancel any pending showKeyboard()
       if (!disposed) {
         focus.unfocus();
@@ -410,6 +428,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
         await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
       } catch (_) {}
       if (disableWindowIme && isAndroid) {
+        imeWindowEnabled = false;
         try {
           await ffi.invokeMethod('enable_soft_keyboard', false);
         } catch (_) {}
@@ -422,7 +441,27 @@ class _BulkInputButtonState extends State<BulkInputButton> {
       builder: (ctx) => StatefulBuilder(builder: (ctx, setS) {
         if (!initialShowScheduled) {
           initialShowScheduled = true;
-          WidgetsBinding.instance.addPostFrameCallback((_) => showKeyboard());
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (disposed || !route.isCurrent) return;
+            if (isAndroid) {
+              // Wait for DialogRoute's 150ms fade-in + Android's async
+              // ViewRootImpl.relayoutWindow() from clearFlags(FLAG_ALT_FOCUSABLE_IM)
+              // to complete so IMMS does not immediately collapse the IME.
+              final expectedGen = generation;
+              initialShowTimer?.cancel();
+              initialShowTimer = Timer(const Duration(milliseconds: 200), () {
+                initialShowTimer = null;
+                if (disposed ||
+                    generation != expectedGen ||
+                    !route.isCurrent) {
+                  return;
+                }
+                unawaited(showKeyboard(allowForceEnable: false));
+              });
+            } else {
+              unawaited(showKeyboard());
+            }
+          });
         }
         final eligibleAll = MobileSessionManager.instance.activeFfis
             .where(_allowed)
@@ -448,6 +487,7 @@ class _BulkInputButtonState extends State<BulkInputButton> {
             setS(() => error = 'Keyboard input not allowed');
             return;
           }
+          c.clearComposing();
           final t = c.text;
           if (t.isEmpty) {
             Navigator.pop(ctx);
@@ -669,9 +709,31 @@ class _BulkInputButtonState extends State<BulkInputButton> {
     );
 
     bulkInputActive = true;
+    var pushed = false;
     try {
-      // cancel upstream timers that would re-take focus / hide the keyboard
+      // Cancel upstream timers and tear down RemotePage's hidden soft-keyboard
+      // TextFormField BEFORE enabling IME / pushing the dialog.
       widget.onAcquireKeyboard();
+      if (isAndroid) {
+        // Clear FLAG_ALT_FOCUSABLE_IM and restore system bars BEFORE pushing
+        // the DialogRoute so Android's async ViewRootImpl.relayoutWindow()
+        // finishes during the dialog's entrance transition instead of colliding
+        // with TextInput.show and collapsing the keyboard right after open.
+        try {
+          await ffi.invokeMethod('enable_soft_keyboard', true);
+          imeWindowEnabled = true;
+        } catch (_) {}
+        unawaited(
+          SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.manual,
+            overlays: SystemUiOverlay.values,
+          ).catchError((_) {}),
+        );
+      }
+      if (!mounted || !_sessionAlive(ffi, owner)) {
+        return;
+      }
+      pushed = true;
       navigator.push<void>(route); // its future may never complete on forced removal
       // Trigger keyboard collapse immediately as soon as the dialog starts
       // dismissing (including tapping the blank scrim outside the dialog),
@@ -686,18 +748,26 @@ class _BulkInputButtonState extends State<BulkInputButton> {
       // controller/focus node are still used by the exit animation until now
       await route.completed;
     } finally {
+      initialShowTimer?.cancel();
+      initialShowTimer = null;
       _activeSubmitCallback = null;
       ++generation;
       final stillForeground =
           MobileSessionManager.instance.isForegroundSession(ffi.sessionId);
       final returnToRemote = stillForeground && _sessionAlive(ffi, owner);
-      await hideKeyboardNow(disableWindowIme: returnToRemote);
+      if (pushed || imeWindowEnabled) {
+        await hideKeyboardNow(disableWindowIme: returnToRemote);
+      }
       disposed = true;
+      c.removeListener(saveDraft);
       c.dispose();
       focus.dispose();
       bulkInputActive = false;
       if (returnToRemote && isAndroid) {
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+        unawaited(
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: [])
+              .catchError((_) {}),
+        );
       }
     }
   }

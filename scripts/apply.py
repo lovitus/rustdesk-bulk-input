@@ -930,61 +930,57 @@ if '/*multi_session_connecting_capsule*/' not in s:
           underlying: WillPopScope(""",
         """        builder: (context, _) => SessionBlockableOverlay(
           state: _blockableOverlayState,
-          upperLayer: [
-            /*multi_session_connecting_capsule*/
-            OverlayEntry(
-            builder: (ctx) => Obx(() {
-              if (_ffi.ffiModel.waitForFirstImage.isFalse) {
-                return const Offstage();
-              }
-              return Positioned(
-                top: 0,
-                right: 0,
-                child: SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(10),
-                    child: Material(
-                      color: Colors.transparent,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (MobileSessionManager.instance.count > 1)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: ActionChip(
-                                backgroundColor: Colors.black87,
-                                avatar: const Icon(Icons.swap_horiz,
-                                    color: Colors.lightBlueAccent, size: 16),
-                                label: Text(
-                                  'Switch (${MobileSessionManager.instance.count})',
-                                  style: const TextStyle(
-                                      color: Colors.white, fontSize: 12),
-                                ),
-                                onPressed: MobileSessionManager
-                                    .instance.switchToPreviousUsed,
+          /*multi_session_connecting_capsule*/
+          upperLayerBuilder: (ctx) => Obx(() {
+            if (_ffi.ffiModel.waitForFirstImage.isFalse) {
+              return const Offstage();
+            }
+            return Positioned(
+              top: 0,
+              right: 0,
+              child: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (MobileSessionManager.instance.count > 1)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ActionChip(
+                              backgroundColor: Colors.black87,
+                              avatar: const Icon(Icons.swap_horiz,
+                                  color: Colors.lightBlueAccent, size: 16),
+                              label: Text(
+                                'Switch (${MobileSessionManager.instance.count})',
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 12),
                               ),
+                              onPressed: MobileSessionManager
+                                  .instance.switchToPreviousUsed,
                             ),
-                          ActionChip(
-                            backgroundColor: Colors.black87,
-                            avatar: const Icon(Icons.home_outlined,
-                                color: Colors.white70, size: 16),
-                            label: const Text(
-                              'Home',
-                              style:
-                                  TextStyle(color: Colors.white, fontSize: 12),
-                            ),
-                            onPressed:
-                                MobileSessionManager.instance.minimizeToHome,
                           ),
-                        ],
-                      ),
+                        ActionChip(
+                          backgroundColor: Colors.black87,
+                          avatar: const Icon(Icons.home_outlined,
+                              color: Colors.white70, size: 16),
+                          label: const Text(
+                            'Home',
+                            style:
+                                TextStyle(color: Colors.white, fontSize: 12),
+                          ),
+                          onPressed:
+                              MobileSessionManager.instance.minimizeToHome,
+                        ),
+                      ],
                     ),
                   ),
                 ),
-              );
-            }),
-          ),
-        ],
+              ),
+            );
+          }),
         underlying: WillPopScope(""",
         'remote_page.dart connecting switcher upperLayer',
     )
