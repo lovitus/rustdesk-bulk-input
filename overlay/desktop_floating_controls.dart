@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/ime_input_logic.dart';
 import 'package:flutter_hbb/common/widgets/privacy_guard_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
@@ -16,6 +18,7 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
 const String kToggleBulkInputActionId = 'toggle_bulk_input';
+const String kToggleDirectImeActionId = 'toggle_direct_ime';
 
 typedef DesktopQuickConnectHandler = Future<void> Function(String peerId);
 
@@ -58,16 +61,18 @@ Future<List<DesktopQuickPeer>> Function()? desktopQuickPeersLoaderOverride;
 
 /// Top-layer translucent floating controls for Desktop (Windows / macOS)
 /// `RemotePage`:
-/// - `DesktopBulkInputButton`: multiline text sender using local OS IME and
-///   `sessionInputString` / `sessionInputKey`, with recent/pinned history and
-///   a cross-focus toggle hotkey (`Ctrl+Alt+Shift+B` / `⌘+⌥+⇧+B`).
+/// - `DesktopBulkInputButton`: vertical glass pill combining Bulk Input
+///   (`Ctrl+Alt+Shift+B` / `⌘+⌥+⇧+B`) and optional Direct Local IME toggle
+///   (`Ctrl+Alt+Shift+I` / `⌘+⌥+⇧+I`).
+/// - `DesktopDirectImeBar`: bottom-center translucent live IME & voice bar
+///   shown only while Direct Local IME mode is active (mouse clicks still pass
+///   through to the remote canvas!).
 /// - `DesktopSessionSwitcherCapsule`: always-visible compact translucent tab
-///   switcher (especially useful in macOS fullscreen where the native tab bar
-///   hides), with wide 50px `<` / `>` click zones, 1:1 lag-free dragging, and
+///   switcher with wide 50px `<` / `>` click zones, 1:1 lag-free dragging, and
 ///   in-place Quick Connect.
 ///
 /// Mounted above `RawKeyFocusScope` / `getBodyForDesktop` with no opaque
-/// backdrop, so all mouse/touch events outside the two floating controls pass
+/// backdrop, so all mouse/touch events outside the floating controls pass
 /// straight through to the remote canvas and toolbar.
 class DesktopFloatingOverlayLayer extends StatelessWidget {
   final String id;
@@ -76,6 +81,10 @@ class DesktopFloatingOverlayLayer extends StatelessWidget {
   final bool Function()? isRemoteFocused;
   final VoidCallback onBeginLocalInput;
   final VoidCallback onEndLocalInput;
+  final ValueListenable<bool>? directImeActive;
+  final ValueChanged<bool>? onSetDirectImeActive;
+  final ValueListenable<int>? directImeResetTick;
+  final ValueListenable<int>? directImeFocusTick;
 
   const DesktopFloatingOverlayLayer({
     Key? key,
@@ -85,6 +94,10 @@ class DesktopFloatingOverlayLayer extends StatelessWidget {
     this.isRemoteFocused,
     required this.onBeginLocalInput,
     required this.onEndLocalInput,
+    this.directImeActive,
+    this.onSetDirectImeActive,
+    this.directImeResetTick,
+    this.directImeFocusTick,
   }) : super(key: key);
 
   @override
@@ -101,7 +114,19 @@ class DesktopFloatingOverlayLayer extends StatelessWidget {
               isRemoteFocused: isRemoteFocused,
               onBeginLocalInput: onBeginLocalInput,
               onEndLocalInput: onEndLocalInput,
+              directImeActive: directImeActive,
+              onSetDirectImeActive: onSetDirectImeActive,
             ),
+            if (directImeActive != null && onSetDirectImeActive != null)
+              DesktopDirectImeBar(
+                ffi: ffi,
+                tabController: tabController,
+                isRemoteFocused: isRemoteFocused,
+                activeListenable: directImeActive!,
+                onSetActive: onSetDirectImeActive!,
+                resetTick: directImeResetTick,
+                focusTick: directImeFocusTick,
+              ),
             DesktopSessionSwitcherCapsule(
               id: id,
               ffi: ffi,
@@ -194,6 +219,8 @@ class DesktopBulkInputButton extends StatefulWidget {
   final bool Function()? isRemoteFocused;
   final VoidCallback onBeginLocalInput;
   final VoidCallback onEndLocalInput;
+  final ValueListenable<bool>? directImeActive;
+  final ValueChanged<bool>? onSetDirectImeActive;
 
   const DesktopBulkInputButton({
     Key? key,
@@ -203,6 +230,8 @@ class DesktopBulkInputButton extends StatefulWidget {
     this.isRemoteFocused,
     required this.onBeginLocalInput,
     required this.onEndLocalInput,
+    this.directImeActive,
+    this.onSetDirectImeActive,
   }) : super(key: key);
 
   @override
@@ -211,6 +240,7 @@ class DesktopBulkInputButton extends StatefulWidget {
 
 class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
   static const double _btnSize = 44.0;
+  static const double _pillHeight = 82.0;
   static const double _edgeMargin = 6.0;
   static const double _dragSlop = 6.0;
   static const Duration _hotkeySubmitCooldown = Duration(milliseconds: 450);
@@ -231,15 +261,20 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
   int? _activePointer;
   Offset? _downGlobal;
   Offset? _lastGlobal;
+  bool _downOnImeHalf = false;
   bool _dragging = false;
   bool _pressed = false;
   bool _hovered = false;
   bool _localChordDown = false;
 
+  bool get _hasDirectIme =>
+      widget.directImeActive != null && widget.onSetDirectImeActive != null;
+
   @override
   void initState() {
     super.initState();
     _sharedPos.addListener(_rebuild);
+    widget.directImeActive?.addListener(_rebuild);
     _attachFfiListeners(widget.ffi);
     _registerShortcut(widget.ffi);
     HardwareKeyboard.instance.addHandler(_handleLocalBulkShortcut);
@@ -248,6 +283,10 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
   @override
   void didUpdateWidget(DesktopBulkInputButton oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.directImeActive, widget.directImeActive)) {
+      oldWidget.directImeActive?.removeListener(_rebuild);
+      widget.directImeActive?.addListener(_rebuild);
+    }
     if (!identical(oldWidget.ffi, widget.ffi)) {
       _detachFfiListeners(oldWidget.ffi);
       _unregisterShortcut(oldWidget.ffi);
@@ -260,6 +299,7 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_handleLocalBulkShortcut);
     _sharedPos.removeListener(_rebuild);
+    widget.directImeActive?.removeListener(_rebuild);
     _detachFfiListeners(widget.ffi);
     _unregisterShortcut(widget.ffi);
     super.dispose();
@@ -406,10 +446,11 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
       return const Positioned(left: 0, top: 0, child: SizedBox.shrink());
     }
     final size = widget.viewportSize ?? MediaQuery.of(context).size;
+    final totalHeight = _hasDirectIme ? _pillHeight : _btnSize;
     final maxX =
         (size.width - _btnSize - _edgeMargin).clamp(_edgeMargin, double.infinity);
-    final maxY =
-        (size.height - _btnSize - _edgeMargin).clamp(_edgeMargin, double.infinity);
+    final maxY = (size.height - totalHeight - _edgeMargin)
+        .clamp(_edgeMargin, double.infinity);
     final defaultPos = Offset(
       (size.width - _btnSize - 12.0).clamp(_edgeMargin, maxX),
       56.0.clamp(_edgeMargin, maxY),
@@ -423,7 +464,9 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
     final bgAlpha = active ? 0.54 : (_hovered ? 0.40 : 0.26);
     final borderAlpha = active ? 0.48 : (_hovered ? 0.36 : 0.24);
     final iconAlpha = active ? 0.96 : (_hovered ? 0.90 : 0.78);
+    final imeOn = widget.directImeActive?.value ?? false;
     final toggleHint = isMacOS ? '⌘⌥⇧B' : 'Ctrl+Alt+Shift+B';
+    final imeHint = isMacOS ? '⌘⌥⇧I' : 'Ctrl+Alt+Shift+I';
 
     return Positioned(
       left: p.dx,
@@ -444,6 +487,7 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
             _activePointer = e.pointer;
             _downGlobal = e.position;
             _lastGlobal = e.position;
+            _downOnImeHalf = _hasDirectIme && e.localPosition.dy >= (_pillHeight / 2);
             _dragging = false;
             setState(() => _pressed = true);
           },
@@ -462,46 +506,118 @@ class _DesktopBulkInputButtonState extends State<DesktopBulkInputButton> {
           onPointerUp: (e) {
             if (e.pointer != _activePointer) return;
             final wasDragging = _dragging;
+            final hitIme = _downOnImeHalf;
             _activePointer = null;
             _downGlobal = null;
             _lastGlobal = null;
+            _downOnImeHalf = false;
             _dragging = false;
             if (_pressed) setState(() => _pressed = false);
-            if (!wasDragging) _open();
+            if (!wasDragging) {
+              if (hitIme && _hasDirectIme) {
+                if (_allowed(widget.ffi)) {
+                  widget.onSetDirectImeActive!(!imeOn);
+                }
+              } else {
+                _open();
+              }
+            }
           },
           onPointerCancel: (e) {
             if (e.pointer != _activePointer) return;
             _activePointer = null;
             _downGlobal = null;
             _lastGlobal = null;
+            _downOnImeHalf = false;
             _dragging = false;
             if (_pressed) setState(() => _pressed = false);
           },
-          child: Tooltip(
-            message: 'Bulk input ($toggleHint)',
-            child: SizedBox(
-              width: _btnSize,
-              height: _btnSize,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: Colors.black.withOpacity(bgAlpha),
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: Colors.white.withOpacity(borderAlpha),
-                    width: 0.75,
-                  ),
-                ),
-                child: Center(
-                  child: Icon(
-                    Icons.edit_note,
-                    size: 22,
-                    color: Colors.white.withOpacity(iconAlpha),
-                    shadows: const [
-                      Shadow(color: Colors.black54, blurRadius: 2),
-                    ],
-                  ),
+          child: SizedBox(
+            width: _btnSize,
+            height: totalHeight,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.black.withOpacity(bgAlpha),
+                borderRadius: BorderRadius.circular(_btnSize / 2),
+                border: Border.all(
+                  color: imeOn
+                      ? Colors.lightBlueAccent.withOpacity(0.68)
+                      : Colors.white.withOpacity(borderAlpha),
+                  width: imeOn ? 1.0 : 0.75,
                 ),
               ),
+              child: _hasDirectIme
+                  ? Column(
+                      mainAxisSize: MainAxisSize.max,
+                      children: [
+                        Expanded(
+                          child: Tooltip(
+                            message: 'Bulk input ($toggleHint)',
+                            child: Center(
+                              child: Icon(
+                                Icons.edit_note,
+                                size: 21,
+                                color: Colors.white.withOpacity(iconAlpha),
+                                shadows: const [
+                                  Shadow(color: Colors.black54, blurRadius: 2),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        Container(
+                          width: 24,
+                          height: 0.75,
+                          color: Colors.white.withOpacity(0.22),
+                        ),
+                        Expanded(
+                          child: Tooltip(
+                            message: imeOn
+                                ? '关闭本地中文直输 ($imeHint)'
+                                : '开启本地中文直输 ($imeHint)',
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: imeOn
+                                    ? Colors.lightBlueAccent.withOpacity(0.24)
+                                    : Colors.transparent,
+                                borderRadius: const BorderRadius.vertical(
+                                  bottom: Radius.circular(_btnSize / 2),
+                                ),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  '中',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                    color: imeOn
+                                        ? Colors.lightBlueAccent
+                                        : Colors.white.withOpacity(iconAlpha),
+                                    shadows: const [
+                                      Shadow(
+                                          color: Colors.black54, blurRadius: 2),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  : Tooltip(
+                      message: 'Bulk input ($toggleHint)',
+                      child: Center(
+                        child: Icon(
+                          Icons.edit_note,
+                          size: 22,
+                          color: Colors.white.withOpacity(iconAlpha),
+                          shadows: const [
+                            Shadow(color: Colors.black54, blurRadius: 2),
+                          ],
+                        ),
+                      ),
+                    ),
             ),
           ),
         ),
@@ -1954,3 +2070,729 @@ class _DesktopSessionSwitcherCapsuleState
     }
   }
 }
+
+String _mapKeyEventToDirectImeId(KeyEvent event) {
+  final lk = event.logicalKey;
+  if (lk == LogicalKeyboardKey.shift ||
+      lk == LogicalKeyboardKey.shiftLeft ||
+      lk == LogicalKeyboardKey.shiftRight) {
+    return 'shift';
+  }
+  if (lk == LogicalKeyboardKey.control ||
+      lk == LogicalKeyboardKey.controlLeft ||
+      lk == LogicalKeyboardKey.controlRight) {
+    return 'control';
+  }
+  if (lk == LogicalKeyboardKey.alt ||
+      lk == LogicalKeyboardKey.altLeft ||
+      lk == LogicalKeyboardKey.altRight) {
+    return 'alt';
+  }
+  if (lk == LogicalKeyboardKey.meta ||
+      lk == LogicalKeyboardKey.metaLeft ||
+      lk == LogicalKeyboardKey.metaRight) {
+    return 'meta';
+  }
+  if (lk == LogicalKeyboardKey.capsLock) return 'caps_lock';
+  if (lk == LogicalKeyboardKey.altGraph) return 'alt_graph';
+  if (lk == LogicalKeyboardKey.fn) return 'fn';
+
+  if (lk == LogicalKeyboardKey.backspace) return 'backspace';
+  if (lk == LogicalKeyboardKey.enter) return 'enter';
+  if (lk == LogicalKeyboardKey.numpadEnter) return 'numpad_enter';
+  if (lk == LogicalKeyboardKey.escape) return 'escape';
+  if (lk == LogicalKeyboardKey.tab) return 'tab';
+  if (lk == LogicalKeyboardKey.delete) return 'delete';
+  if (lk == LogicalKeyboardKey.insert) return 'insert';
+  if (lk == LogicalKeyboardKey.arrowLeft) return 'arrow_left';
+  if (lk == LogicalKeyboardKey.arrowRight) return 'arrow_right';
+  if (lk == LogicalKeyboardKey.arrowUp) return 'arrow_up';
+  if (lk == LogicalKeyboardKey.arrowDown) return 'arrow_down';
+  if (lk == LogicalKeyboardKey.home) return 'home';
+  if (lk == LogicalKeyboardKey.end) return 'end';
+  if (lk == LogicalKeyboardKey.pageUp) return 'page_up';
+  if (lk == LogicalKeyboardKey.pageDown) return 'page_down';
+  if (lk == LogicalKeyboardKey.space) return 'space';
+  if (lk == LogicalKeyboardKey.f1) return 'f1';
+  if (lk == LogicalKeyboardKey.f2) return 'f2';
+  if (lk == LogicalKeyboardKey.f3) return 'f3';
+  if (lk == LogicalKeyboardKey.f4) return 'f4';
+  if (lk == LogicalKeyboardKey.f5) return 'f5';
+  if (lk == LogicalKeyboardKey.f6) return 'f6';
+  if (lk == LogicalKeyboardKey.f7) return 'f7';
+  if (lk == LogicalKeyboardKey.f8) return 'f8';
+  if (lk == LogicalKeyboardKey.f9) return 'f9';
+  if (lk == LogicalKeyboardKey.f10) return 'f10';
+  if (lk == LogicalKeyboardKey.f11) return 'f11';
+  if (lk == LogicalKeyboardKey.f12) return 'f12';
+
+  // Physical key fallback for letters / digits / punctuation so Ctrl+C / Cmd+V
+  // still match cleanly even when the local OS layout is Chinese / non-Latin.
+  final pk = event.physicalKey;
+  final physicalMap = <PhysicalKeyboardKey, String>{
+    PhysicalKeyboardKey.keyA: 'a',
+    PhysicalKeyboardKey.keyB: 'b',
+    PhysicalKeyboardKey.keyC: 'c',
+    PhysicalKeyboardKey.keyD: 'd',
+    PhysicalKeyboardKey.keyE: 'e',
+    PhysicalKeyboardKey.keyF: 'f',
+    PhysicalKeyboardKey.keyG: 'g',
+    PhysicalKeyboardKey.keyH: 'h',
+    PhysicalKeyboardKey.keyI: 'i',
+    PhysicalKeyboardKey.keyJ: 'j',
+    PhysicalKeyboardKey.keyK: 'k',
+    PhysicalKeyboardKey.keyL: 'l',
+    PhysicalKeyboardKey.keyM: 'm',
+    PhysicalKeyboardKey.keyN: 'n',
+    PhysicalKeyboardKey.keyO: 'o',
+    PhysicalKeyboardKey.keyP: 'p',
+    PhysicalKeyboardKey.keyQ: 'q',
+    PhysicalKeyboardKey.keyR: 'r',
+    PhysicalKeyboardKey.keyS: 's',
+    PhysicalKeyboardKey.keyT: 't',
+    PhysicalKeyboardKey.keyU: 'u',
+    PhysicalKeyboardKey.keyV: 'v',
+    PhysicalKeyboardKey.keyW: 'w',
+    PhysicalKeyboardKey.keyX: 'x',
+    PhysicalKeyboardKey.keyY: 'y',
+    PhysicalKeyboardKey.keyZ: 'z',
+    PhysicalKeyboardKey.digit0: '0',
+    PhysicalKeyboardKey.digit1: '1',
+    PhysicalKeyboardKey.digit2: '2',
+    PhysicalKeyboardKey.digit3: '3',
+    PhysicalKeyboardKey.digit4: '4',
+    PhysicalKeyboardKey.digit5: '5',
+    PhysicalKeyboardKey.digit6: '6',
+    PhysicalKeyboardKey.digit7: '7',
+    PhysicalKeyboardKey.digit8: '8',
+    PhysicalKeyboardKey.digit9: '9',
+    PhysicalKeyboardKey.comma: ',',
+    PhysicalKeyboardKey.period: '.',
+    PhysicalKeyboardKey.slash: '/',
+    PhysicalKeyboardKey.semicolon: ';',
+    PhysicalKeyboardKey.quote: "'",
+    PhysicalKeyboardKey.bracketLeft: '[',
+    PhysicalKeyboardKey.bracketRight: ']',
+    PhysicalKeyboardKey.backslash: '\\',
+    PhysicalKeyboardKey.minus: '-',
+    PhysicalKeyboardKey.equal: '=',
+    PhysicalKeyboardKey.backquote: '`',
+  };
+  final byPhysical = physicalMap[pk];
+  if (byPhysical != null) return byPhysical;
+
+  final label = lk.keyLabel;
+  if (label.length == 1) {
+    return label.toLowerCase();
+  }
+  return '';
+}
+
+/// Optional bottom-center translucent Direct Local IME bar for Desktop
+/// (Windows x64 / macOS arm64).
+///
+/// While active, `rdev::grab` is paused WITHOUT blocking remote mouse clicks,
+/// so the user can click any remote text box and type Chinese/English or use
+/// local voice dictation (`Win+H` / macOS Dictation) directly into the remote
+/// cursor. Committed text streams via `KeyEvent::Seq` (bypassing remote IME),
+/// while navigation keys, Enter/Shift+Enter, and Ctrl/Cmd/Alt shortcuts forward
+/// via `bind.sessionInputKey`.
+class DesktopDirectImeBar extends StatefulWidget {
+  final FFI ffi;
+  final DesktopTabController? tabController;
+  final bool Function()? isRemoteFocused;
+  final ValueListenable<bool> activeListenable;
+  final ValueChanged<bool> onSetActive;
+  final ValueListenable<int>? resetTick;
+  final ValueListenable<int>? focusTick;
+
+  const DesktopDirectImeBar({
+    Key? key,
+    required this.ffi,
+    this.tabController,
+    this.isRemoteFocused,
+    required this.activeListenable,
+    required this.onSetActive,
+    this.resetTick,
+    this.focusTick,
+  }) : super(key: key);
+
+  @override
+  State<DesktopDirectImeBar> createState() => _DesktopDirectImeBarState();
+}
+
+class _DesktopDirectImeBarState extends State<DesktopDirectImeBar> {
+  static final Map<FFI, _DesktopDirectImeBarState> _shortcutOwners =
+      <FFI, _DesktopDirectImeBarState>{};
+  static const Duration _toggleCooldown = Duration(milliseconds: 300);
+
+  final LiveImeEngine _engine = LiveImeEngine(useAnchor: false);
+  final TextEditingController _ctrl = TextEditingController();
+  final FocusNode _focus = FocusNode(debugLabel: 'desktopDirectImeFocus');
+
+  StreamSubscription<bool>? _piSub;
+  StreamSubscription<bool>? _firstImgSub;
+  StreamSubscription<DesktopTabState>? _tabSub;
+  Future<void> _sendChain = Future<void>.value();
+  bool _syncingController = false;
+  bool _localChordDown = false;
+  DateTime? _lastToggleAt;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.activeListenable.addListener(_onActiveChanged);
+    widget.resetTick?.addListener(_onResetTick);
+    widget.focusTick?.addListener(_onFocusTick);
+    _tabSub = widget.tabController?.state.listen(_onTabStateChanged);
+    _attachFfiListeners(widget.ffi);
+    _registerShortcut(widget.ffi);
+    HardwareKeyboard.instance.addHandler(_handleLocalDirectImeChord);
+    if (widget.activeListenable.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _focusField());
+    }
+  }
+
+  @override
+  void didUpdateWidget(DesktopDirectImeBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.activeListenable, widget.activeListenable)) {
+      oldWidget.activeListenable.removeListener(_onActiveChanged);
+      widget.activeListenable.addListener(_onActiveChanged);
+    }
+    if (!identical(oldWidget.resetTick, widget.resetTick)) {
+      oldWidget.resetTick?.removeListener(_onResetTick);
+      widget.resetTick?.addListener(_onResetTick);
+    }
+    if (!identical(oldWidget.focusTick, widget.focusTick)) {
+      oldWidget.focusTick?.removeListener(_onFocusTick);
+      widget.focusTick?.addListener(_onFocusTick);
+    }
+    if (!identical(oldWidget.tabController, widget.tabController)) {
+      _tabSub?.cancel();
+      _tabSub = widget.tabController?.state.listen(_onTabStateChanged);
+    }
+    if (!identical(oldWidget.ffi, widget.ffi)) {
+      _detachFfiListeners(oldWidget.ffi);
+      _unregisterShortcut(oldWidget.ffi);
+      _attachFfiListeners(widget.ffi);
+      _registerShortcut(widget.ffi);
+    }
+  }
+
+  @override
+  void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleLocalDirectImeChord);
+    widget.activeListenable.removeListener(_onActiveChanged);
+    widget.resetTick?.removeListener(_onResetTick);
+    widget.focusTick?.removeListener(_onFocusTick);
+    _tabSub?.cancel();
+    _tabSub = null;
+    _detachFfiListeners(widget.ffi);
+    _unregisterShortcut(widget.ffi);
+    _ctrl.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _onTabStateChanged(DesktopTabState _) {
+    if (!mounted || !widget.activeListenable.value) return;
+    _resetIme();
+    if (_isSelectedTab) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _focusField());
+    } else if (_focus.hasFocus) {
+      _focus.unfocus();
+    }
+  }
+
+  void _registerShortcut(FFI ffi) {
+    _shortcutOwners[ffi] = this;
+    ffi.shortcutModel
+        .register(kToggleDirectImeActionId, _handleRemoteToggleShortcut);
+  }
+
+  void _unregisterShortcut(FFI ffi) {
+    if (identical(_shortcutOwners[ffi], this)) {
+      _shortcutOwners.remove(ffi);
+      ffi.shortcutModel.unregister(kToggleDirectImeActionId);
+    }
+  }
+
+  void _attachFfiListeners(FFI ffi) {
+    ffi.ffiModel.addListener(_rebuild);
+    _piSub = ffi.ffiModel.pi.isSet.listen((_) => _rebuild());
+    _firstImgSub = ffi.ffiModel.waitForFirstImage.listen((_) => _rebuild());
+  }
+
+  void _detachFfiListeners(FFI ffi) {
+    ffi.ffiModel.removeListener(_rebuild);
+    _piSub?.cancel();
+    _piSub = null;
+    _firstImgSub?.cancel();
+    _firstImgSub = null;
+  }
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  bool get _visible =>
+      widget.ffi.ffiModel.keyboard &&
+      widget.ffi.ffiModel.pi.isSet.isTrue &&
+      widget.ffi.ffiModel.waitForFirstImage.isFalse;
+
+  bool get _allowed =>
+      !widget.ffi.closed &&
+      widget.ffi.ffiModel.keyboard &&
+      !widget.ffi.inputModel.isViewOnly &&
+      widget.ffi.inputModel.keyboardInputAllowed;
+
+  bool get _anyModalOpen =>
+      _DesktopBulkInputButtonState._dialogOpen ||
+      _DesktopSessionSwitcherCapsuleState._switcherDialogOpen;
+
+  bool get _isSelectedTab {
+    final ctrl = widget.tabController;
+    if (ctrl == null) return true;
+    final st = ctrl.state.value;
+    final sel = st.selected;
+    return sel >= 0 &&
+        sel < st.tabs.length &&
+        st.tabs[sel].key == widget.ffi.id;
+  }
+
+  bool get _inToggleCooldown {
+    final last = _lastToggleAt;
+    if (last == null) return false;
+    return DateTime.now().difference(last) < _toggleCooldown;
+  }
+
+  void _toggleDirectIme() {
+    if (_inToggleCooldown) return;
+    if (!widget.activeListenable.value && (!_visible || !_allowed)) return;
+    _lastToggleAt = DateTime.now();
+    widget.onSetActive(!widget.activeListenable.value);
+  }
+
+  void _handleRemoteToggleShortcut() {
+    if (!mounted || !_isSelectedTab || _anyModalOpen) return;
+    _toggleDirectIme();
+  }
+
+  bool _handleLocalDirectImeChord(KeyEvent event) {
+    if (!mounted || !_isSelectedTab) return false;
+
+    if (event is KeyUpEvent) {
+      if (event.physicalKey == PhysicalKeyboardKey.keyI && _localChordDown) {
+        _localChordDown = false;
+        return true;
+      }
+      if (_localChordDown && _isBulkToggleModifierKey(event.physicalKey)) {
+        _localChordDown = false;
+      }
+      return false;
+    }
+
+    if (event.physicalKey != PhysicalKeyboardKey.keyI) return false;
+    if (event is KeyRepeatEvent) return _localChordDown;
+    if (event is! KeyDownEvent) return false;
+    if (!_isBulkToggleChordPressed(HardwareKeyboard.instance)) return false;
+    if (_anyModalOpen) return false;
+
+    // When remote canvas owns grab, let Rust's shortcut matcher handle it cleanly.
+    if (!widget.activeListenable.value &&
+        (widget.isRemoteFocused?.call() ?? false)) {
+      return false;
+    }
+
+    _localChordDown = true;
+    _toggleDirectIme();
+    return true;
+  }
+
+  void _onActiveChanged() {
+    _resetIme();
+    if (widget.activeListenable.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _focusField());
+    } else {
+      if (_focus.hasFocus) _focus.unfocus();
+    }
+    _rebuild();
+  }
+
+  void _onResetTick() {
+    _resetIme();
+  }
+
+  void _onFocusTick() {
+    if (widget.activeListenable.value && !_anyModalOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _focusField());
+    }
+  }
+
+  void _focusField() {
+    if (!mounted ||
+        !widget.activeListenable.value ||
+        _anyModalOpen ||
+        !_isSelectedTab) {
+      return;
+    }
+    if (!_focus.hasFocus) {
+      _focus.requestFocus();
+    }
+  }
+
+  void _syncController(String text, int cursorOffset) {
+    final offset = cursorOffset.clamp(0, text.length);
+    _syncingController = true;
+    try {
+      _ctrl.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: offset),
+        composing: TextRange.empty,
+      );
+    } finally {
+      _syncingController = false;
+    }
+  }
+
+  void _resetIme() {
+    final u = _engine.reset();
+    _syncController(u.syncText, u.syncCursorOffset);
+  }
+
+  void _onTextChanged(String _) {
+    if (_syncingController) return;
+    if (!widget.activeListenable.value || !_allowed) return;
+
+    final v = _ctrl.value;
+    final snap = LiveImeSnapshot(
+      text: v.text,
+      selectionOffset: v.selection.baseOffset,
+      composingStart: v.composing.start,
+      composingEnd: v.composing.end,
+    );
+    final update = _engine.process(snap);
+    if (update.needsControllerSync) {
+      _syncController(update.syncText, update.syncCursorOffset);
+    }
+    if (update.ops.isNotEmpty) {
+      _enqueueOps(update.ops);
+    }
+  }
+
+  void _sendShiftEnter() {
+    if (!_allowed) return;
+    final v = _ctrl.value;
+    if (v.isComposingRangeValid) {
+      final flushUpdate = _engine.process(LiveImeSnapshot(
+        text: v.text,
+        selectionOffset: v.selection.baseOffset,
+        composingStart: -1,
+        composingEnd: -1,
+      ));
+      if (flushUpdate.ops.isNotEmpty) {
+        _enqueueOps(flushUpdate.ops);
+      }
+    }
+    _enqueueOps(const <LiveImeOp>[LiveImeOp.enter(shift: true)]);
+    _resetIme();
+    _focusField();
+  }
+
+  KeyEventResult _handleFieldKeyEvent(FocusNode node, KeyEvent event) {
+    if (_syncingController) return KeyEventResult.ignored;
+    if (!widget.activeListenable.value || !_allowed) {
+      return KeyEventResult.ignored;
+    }
+
+    // Let our global Primary+Alt+Shift+B / I chord handlers run untouched.
+    if ((event.physicalKey == PhysicalKeyboardKey.keyB ||
+            event.physicalKey == PhysicalKeyboardKey.keyI) &&
+        _isBulkToggleChordPressed(HardwareKeyboard.instance)) {
+      return KeyEventResult.ignored;
+    }
+
+    final kb = HardwareKeyboard.instance;
+    final keyId = _mapKeyEventToDirectImeId(event);
+    if (keyId.isEmpty) return KeyEventResult.ignored;
+
+    final altGraph = !isMacOS &&
+        kb.logicalKeysPressed.contains(LogicalKeyboardKey.altGraph);
+    final decision = routeDesktopDirectImeKey(
+      keyId: keyId,
+      isKeyDownOrRepeat: event is KeyDownEvent || event is KeyRepeatEvent,
+      isMacOS: isMacOS,
+      composingActive: _ctrl.value.isComposingRangeValid,
+      textIsEmpty: _ctrl.text.isEmpty,
+      ctrl: kb.isControlPressed,
+      alt: kb.isAltPressed,
+      shift: kb.isShiftPressed,
+      command: kb.isMetaPressed,
+      altGraph: altGraph,
+    );
+
+    switch (decision.disposition) {
+      case DirectImeKeyDisposition.ignoreForLocalIme:
+        return KeyEventResult.ignored;
+      case DirectImeKeyDisposition.consumeOnly:
+        return KeyEventResult.handled;
+      case DirectImeKeyDisposition.forwardToRemote:
+        _enqueueKey(
+          vkName: decision.vkName,
+          alt: decision.alt,
+          ctrl: decision.ctrl,
+          shift: decision.shift,
+          command: decision.command,
+        );
+        if (decision.resetTail) {
+          _resetIme();
+        }
+        return KeyEventResult.handled;
+    }
+  }
+
+  void _enqueueKey({
+    required String vkName,
+    required bool alt,
+    required bool ctrl,
+    required bool shift,
+    required bool command,
+  }) {
+    final ffi = widget.ffi;
+    _sendChain = _sendChain.then((_) async {
+      if (ffi.closed || !_allowed) return;
+      await bind.sessionInputKey(
+        sessionId: ffi.sessionId,
+        name: vkName,
+        down: false,
+        press: true,
+        alt: alt,
+        ctrl: ctrl,
+        shift: shift,
+        command: command,
+      );
+    }).catchError((_) {});
+  }
+
+  void _enqueueOps(List<LiveImeOp> ops) {
+    final copied = List<LiveImeOp>.of(ops, growable: false);
+    final ffi = widget.ffi;
+    _sendChain = _sendChain.then((_) async {
+      for (final op in copied) {
+        if (ffi.closed || !_allowed) return;
+        final sid = ffi.sessionId;
+        switch (op.type) {
+          case LiveImeOpType.backspace:
+            for (var i = 0; i < op.count; i++) {
+              if (ffi.closed || !_allowed) return;
+              await bind.sessionInputKey(
+                sessionId: sid,
+                name: 'VK_BACK',
+                down: false,
+                press: true,
+                alt: false,
+                ctrl: false,
+                shift: false,
+                command: false,
+              );
+            }
+            break;
+          case LiveImeOpType.text:
+            if (op.text.isEmpty) break;
+            await bind.sessionInputString(sessionId: sid, value: op.text);
+            break;
+          case LiveImeOpType.space:
+            await bind.sessionInputKey(
+              sessionId: sid,
+              name: 'VK_SPACE',
+              down: false,
+              press: true,
+              alt: false,
+              ctrl: false,
+              shift: false,
+              command: false,
+            );
+            break;
+          case LiveImeOpType.enter:
+            await bind.sessionInputKey(
+              sessionId: sid,
+              name: 'VK_RETURN',
+              down: false,
+              press: true,
+              alt: false,
+              ctrl: false,
+              shift: op.shift,
+              command: false,
+            );
+            break;
+          case LiveImeOpType.tab:
+            await bind.sessionInputKey(
+              sessionId: sid,
+              name: 'VK_TAB',
+              down: false,
+              press: true,
+              alt: false,
+              ctrl: false,
+              shift: false,
+              command: false,
+            );
+            break;
+          case LiveImeOpType.hotkeyChar:
+          case LiveImeOpType.hotkeyKey:
+            await bind.sessionInputKey(
+              sessionId: sid,
+              name: op.text,
+              down: false,
+              press: true,
+              alt: false,
+              ctrl: false,
+              shift: false,
+              command: false,
+            );
+            break;
+        }
+      }
+    }).catchError((_) {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.activeListenable.value || !_visible || !_allowed) {
+      return const Positioned(left: 0, bottom: 0, child: SizedBox.shrink());
+    }
+    final imeHint = isMacOS ? '⌘⌥⇧I' : 'Ctrl+Alt+Shift+I';
+    return Positioned(
+      left: 16,
+      right: 16,
+      bottom: 10,
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460),
+          child: Material(
+            color: Colors.transparent,
+            child: Container(
+              height: 36,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: Colors.black.withOpacity(0.68),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: Colors.lightBlueAccent.withOpacity(0.58),
+                  width: 0.9,
+                ),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black38,
+                    blurRadius: 8,
+                    offset: Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: const BoxDecoration(
+                      color: Colors.lightBlueAccent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  const Text(
+                    '中 IME',
+                    style: TextStyle(
+                      color: Colors.lightBlueAccent,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Focus(
+                      skipTraversal: true,
+                      onKeyEvent: _handleFieldKeyEvent,
+                      child: TextField(
+                        controller: _ctrl,
+                        focusNode: _focus,
+                        maxLines: 1,
+                        onTapOutside: (_) {},
+                        cursorColor: Colors.lightBlueAccent,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          height: 1.2,
+                        ),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          border: InputBorder.none,
+                          contentPadding:
+                              const EdgeInsets.symmetric(vertical: 6),
+                          hintText: '本地中文 / 语音直输（鼠标可点远端）',
+                          hintStyle: TextStyle(
+                            color: Colors.white.withOpacity(0.45),
+                            fontSize: 12,
+                          ),
+                        ),
+                        onChanged: _onTextChanged,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: 'Shift+Enter (换行不发送)',
+                    child: InkResponse(
+                      radius: 14,
+                      onTap: _sendShiftEnter,
+                      child: Container(
+                        height: 22,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withOpacity(0.12),
+                          borderRadius: BorderRadius.circular(11),
+                          border: Border.all(
+                            color: Colors.white.withOpacity(0.24),
+                            width: 0.75,
+                          ),
+                        ),
+                        child: Text(
+                          '⇧↵',
+                          style: TextStyle(
+                            color: Colors.white.withOpacity(0.92),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: '关闭本地中文直输 ($imeHint)',
+                    child: InkResponse(
+                      radius: 14,
+                      onTap: () => widget.onSetActive(false),
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Icon(
+                          Icons.close,
+                          size: 15,
+                          color: Colors.white.withOpacity(0.78),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+

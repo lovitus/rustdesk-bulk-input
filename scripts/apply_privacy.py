@@ -274,6 +274,8 @@ def patch_mobile_remote_page_dart(up: Path) -> None:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            _mobileIme.resetController(
+                                                _textController);
                                             if (_showEdit) {
                                               setState(() => _showEdit = false);
                                             }
@@ -288,6 +290,8 @@ def patch_mobile_remote_page_dart(up: Path) -> None:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            _mobileIme.resetController(
+                                                _textController);
                                             if (_showEdit) {
                                               setState(() => _showEdit = false);
                                             }
@@ -333,6 +337,10 @@ def patch_desktop_remote_page_dart(up: Path) -> None:
                       isRemoteFocused: () => _rawKeyFocusNode.hasPrimaryFocus,
                       onBeginLocalInput: _beginBulkLocalInput,
                       onEndLocalInput: _endBulkLocalInput,
+                      directImeActive: _directImeActive,
+                      onSetDirectImeActive: _setDirectImeActive,
+                      directImeResetTick: _directImeResetTick,
+                      directImeFocusTick: _directImeFocusTick,
                     )),
             ],""",
         """              Obx(() => _ffi.inputModel.relativeMouseMode.value
@@ -344,6 +352,10 @@ def patch_desktop_remote_page_dart(up: Path) -> None:
                       isRemoteFocused: () => _rawKeyFocusNode.hasPrimaryFocus,
                       onBeginLocalInput: _beginBulkLocalInput,
                       onEndLocalInput: _endBulkLocalInput,
+                      directImeActive: _directImeActive,
+                      onSetDirectImeActive: _setDirectImeActive,
+                      directImeResetTick: _directImeResetTick,
+                      directImeFocusTick: _directImeFocusTick,
                     )),
               PrivacyModePersistentBanner(
                 peerId: widget.id,

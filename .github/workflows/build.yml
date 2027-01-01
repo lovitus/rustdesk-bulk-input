@@ -124,11 +124,12 @@ jobs:
       - name: Unit tests
         run: |
           mkdir -p t/lib t/test && cd t
-          cp ../patch/overlay/bulk_input_logic.dart ../patch/overlay/multi_session_logic.dart ../patch/overlay/privacy_guard_logic.dart lib/
-          cp ../patch/overlay/bulk_input_logic_test.dart ../patch/overlay/multi_session_logic_test.dart ../patch/overlay/privacy_guard_logic_test.dart test/
+          cp ../patch/overlay/bulk_input_logic.dart ../patch/overlay/multi_session_logic.dart ../patch/overlay/privacy_guard_logic.dart ../patch/overlay/ime_input_logic.dart lib/
+          cp ../patch/overlay/bulk_input_logic_test.dart ../patch/overlay/multi_session_logic_test.dart ../patch/overlay/privacy_guard_logic_test.dart ../patch/overlay/ime_input_logic_test.dart test/
           sed -i "s#import 'bulk_input_logic.dart'#import 'package:t/bulk_input_logic.dart'#" test/bulk_input_logic_test.dart
           sed -i "s#import 'multi_session_logic.dart'#import 'package:t/multi_session_logic.dart'#" test/multi_session_logic_test.dart
           sed -i "s#import 'privacy_guard_logic.dart'#import 'package:t/privacy_guard_logic.dart'#" test/privacy_guard_logic_test.dart
+          sed -i "s#import 'ime_input_logic.dart'#import 'package:t/ime_input_logic.dart'#" test/ime_input_logic_test.dart
           printf 'name: t\nenvironment:\n  sdk: ">=3.0.0 <4.0.0"\ndev_dependencies:\n  test: any\n' > pubspec.yaml
           dart pub get && dart test
 
@@ -283,12 +284,14 @@ jobs:
             lib/mobile/widgets/bulk_input.dart \
             lib/mobile/widgets/bulk_input_history.dart \
             lib/mobile/widgets/bulk_input_logic.dart \
+            lib/mobile/widgets/mobile_ime_bar.dart \
             lib/mobile/widgets/multi_session_logic.dart \
             lib/mobile/widgets/multi_session_switcher.dart \
             lib/mobile/pages/remote_page.dart \
             lib/main.dart \
             lib/common.dart \
             lib/common/widgets/dialog.dart \
+            lib/common/widgets/ime_input_logic.dart \
             lib/common/widgets/peer_card.dart \
             lib/common/widgets/privacy_guard_logic.dart \
             lib/common/widgets/privacy_guard_widgets.dart \
@@ -420,12 +423,14 @@ jobs:
             lib/mobile/widgets/bulk_input.dart \
             lib/mobile/widgets/bulk_input_history.dart \
             lib/mobile/widgets/bulk_input_logic.dart \
+            lib/mobile/widgets/mobile_ime_bar.dart \
             lib/mobile/widgets/multi_session_logic.dart \
             lib/mobile/widgets/multi_session_switcher.dart \
             lib/mobile/pages/remote_page.dart \
             lib/main.dart \
             lib/common.dart \
             lib/common/widgets/dialog.dart \
+            lib/common/widgets/ime_input_logic.dart \
             lib/common/widgets/peer_card.dart \
             lib/common/widgets/privacy_guard_logic.dart \
             lib/common/widgets/privacy_guard_widgets.dart \
@@ -571,12 +576,14 @@ jobs:
             lib/mobile/widgets/bulk_input.dart \
             lib/mobile/widgets/bulk_input_history.dart \
             lib/mobile/widgets/bulk_input_logic.dart \
+            lib/mobile/widgets/mobile_ime_bar.dart \
             lib/mobile/widgets/multi_session_logic.dart \
             lib/mobile/widgets/multi_session_switcher.dart \
             lib/mobile/pages/remote_page.dart \
             lib/main.dart \
             lib/common.dart \
             lib/common/widgets/dialog.dart \
+            lib/common/widgets/ime_input_logic.dart \
             lib/common/widgets/peer_card.dart \
             lib/common/widgets/privacy_guard_logic.dart \
             lib/common/widgets/privacy_guard_widgets.dart \

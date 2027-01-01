@@ -13,10 +13,14 @@ for f in (
     'bulk_input.dart',
     'bulk_input_history.dart',
     'bulk_input_logic.dart',
+    'mobile_ime_bar.dart',
     'multi_session_logic.dart',
     'multi_session_switcher.dart',
 ):
     shutil.copy(here / f, w / f)
+
+cw = up / 'flutter/lib/common/widgets'
+shutil.copy(here / 'ime_input_logic.dart', cw / 'ime_input_logic.dart')
 
 dw = up / 'flutter/lib/desktop/widgets'
 shutil.copy(here / 'desktop_floating_controls.dart', dw / 'desktop_floating_controls.dart')
@@ -401,6 +405,7 @@ s = read_utf8(p)
 
 for imp in (
     "import 'package:flutter_hbb/mobile/widgets/bulk_input.dart';\n",
+    "import 'package:flutter_hbb/mobile/widgets/mobile_ime_bar.dart';\n",
     "import 'package:flutter_hbb/mobile/widgets/multi_session_switcher.dart';\n",
 ):
     if imp not in s:
@@ -884,7 +889,20 @@ if '/*multi_session_floating_layer*/' not in s:
                                     return Stack(
                                       fit: StackFit.expand,
                                       children: [
-                                        {inner_child},
+                                        Listener(
+                                          behavior: HitTestBehavior.translucent,
+                                          onPointerDown: (_) =>
+                                              _mobileIme.onRemoteCursorMoved(
+                                                  _textController),
+                                          child: {inner_child},
+                                        ),
+                                        MobileImeFloatingBar(
+                                          controller: _mobileIme,
+                                          textController: _textController,
+                                          ffi: _ffi,
+                                          visible:
+                                              _showEdit && !bulkInputActive,
+                                        ),
                                         BulkInputButton(
                                           ffi: _ffi,
                                           viewportSize: vpSize,
@@ -892,6 +910,8 @@ if '/*multi_session_floating_layer*/' not in s:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            _mobileIme.resetController(
+                                                _textController);
                                             if (_showEdit) {{
                                               setState(() => _showEdit = false);
                                             }}
@@ -905,6 +925,8 @@ if '/*multi_session_floating_layer*/' not in s:
                                             _timer?.cancel();
                                             _iosKeyboardWorkaroundTimer
                                                 ?.cancel();
+                                            _mobileIme.resetController(
+                                                _textController);
                                             if (_showEdit) {{
                                               setState(() => _showEdit = false);
                                             }}
@@ -1022,11 +1044,93 @@ if gate + '    if (bulkInputActive) {' not in s:
         'wayland gate',
     )
 
+# 5e. Unified Mobile Live IME engine (replaces `'1' * 1024` length-diff handler)
+if 'final MobileImeSessionController _mobileIme' not in s:
+    s = patch_once(
+        s,
+        "  String _value = '';\n",
+        "  final MobileImeSessionController _mobileIme =\n"
+        "      MobileImeSessionController();\n",
+        'mobile remote_page.dart _mobileIme field',
+    )
+
+if '/*mobile_live_ime_handler*/' not in s:
+    s = replace_range_anchored(
+        s,
+        '  void _handleIOSSoftKeyboardInput(String newValue) {\n',
+        '  void inputChar(String char) {\n',
+        lambda _: (
+            '  // handle mobile virtual keyboard /*mobile_live_ime_handler*/\n'
+            '  void handleSoftKeyboardInput(String newValue) {\n'
+            '    if (!inputModel.keyboardInputAllowed) {\n'
+            '      return;\n'
+            '    }\n'
+            '    _mobileIme.handleChanged(_textController, _ffi);\n'
+            '  }\n\n'
+        ),
+        'mobile remote_page.dart handleSoftKeyboardInput',
+    )
+
+if '_mobileIme.resetController(_textController);' not in s.split('void _openKeyboardUnlocked()', 1)[-1][:500]:
+    s = patch_once(
+        s,
+        "    // destroy first, so that our _value trick can work\n"
+        "    _value = initText;\n"
+        "    _textController.text = _value;\n",
+        "    // Reset live IME engine cleanly to neutral anchor before showing.\n"
+        "    _mobileIme.resetController(_textController);\n",
+        'mobile remote_page.dart _openKeyboardUnlocked resetController',
+    )
+
+if '/*mobile_ime_hide_reset*/' not in s:
+    s = patch_once(
+        s,
+        "    if (!visible) {\n"
+        "      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);\n",
+        "    if (!visible) {\n"
+        "      _mobileIme.resetController(_textController); /*mobile_ime_hide_reset*/\n"
+        "      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);\n",
+        'mobile remote_page.dart onSoftKeyboardChanged hide reset',
+    )
+
+if '/*mobile_ime_fab_reset*/' not in s:
+    s = patch_once(
+        s,
+        "                      if (keyboardIsVisible) {\n"
+        "                        _showEdit = false;\n",
+        "                      if (keyboardIsVisible) {\n"
+        "                        _showEdit = false;\n"
+        "                        _mobileIme.resetController(_textController); /*mobile_ime_fab_reset*/\n",
+        'mobile remote_page.dart FAB hide reset',
+    )
+
+if '_mobileIme.handleFallbackKeyEvent(' not in s:
+    s = patch_once(
+        s,
+        "                  : TextFormField(\n"
+        "                      textInputAction: TextInputAction.newline,",
+        "                  : Focus(\n"
+        "                      skipTraversal: true,\n"
+        "                      onKeyEvent: (_, e) => _mobileIme.handleFallbackKeyEvent(\n"
+        "                          e, _textController, _ffi),\n"
+        "                      child: TextFormField(\n"
+        "                      textInputAction: TextInputAction.newline,",
+        'mobile remote_page.dart wrap hidden TextFormField Focus open',
+    )
+    s = patch_once(
+        s,
+        "                      onChanged: handleSoftKeyboardInput,\n"
+        "                    ).workaroundFreezeLinuxMint(),",
+        "                      onChanged: handleSoftKeyboardInput,\n"
+        "                    ).workaroundFreezeLinuxMint()),",
+        'mobile remote_page.dart wrap hidden TextFormField Focus close',
+    )
+
 write_utf8(p, s)
 
 # ==============================================================================
 # 6. Patch flutter/lib/desktop/pages/remote_page.dart (Windows / macOS floating
-#    BulkInputButton + SessionSwitcherCapsule)
+#    BulkInputButton + Direct Local IME + SessionSwitcherCapsule)
 # ==============================================================================
 dp = up / 'flutter/lib/desktop/pages/remote_page.dart'
 ds_remote = read_utf8(dp)
@@ -1040,11 +1144,144 @@ if DESKTOP_IMP not in ds_remote:
         'desktop remote_page.dart desktop_floating_controls import',
     )
 
-if 'void _beginBulkLocalInput()' not in ds_remote:
+if 'final ValueNotifier<bool> _directImeActive' not in ds_remote:
+    ds_remote = patch_once(
+        ds_remote,
+        '  final FocusNode _rawKeyFocusNode = FocusNode(debugLabel: "rawkeyFocusNode");\n',
+        '  final FocusNode _rawKeyFocusNode = FocusNode(debugLabel: "rawkeyFocusNode");\n'
+        '  final ValueNotifier<bool> _directImeActive = ValueNotifier<bool>(false);\n'
+        '  final ValueNotifier<int> _directImeResetTick = ValueNotifier<int>(0);\n'
+        '  final ValueNotifier<int> _directImeFocusTick = ValueNotifier<int>(0);\n',
+        'desktop remote_page.dart _directImeActive fields',
+    )
+
+if '!_directImeActive.value' not in ds_remote:
+    ds_remote = patch_once(
+        ds_remote,
+        "  bool get _windowsCanFocusRemoteInput =>\n"
+        "      _isSelectedTab && _blockableOverlayState.middleBlocked.isFalse;",
+        "  bool get _windowsCanFocusRemoteInput =>\n"
+        "      _isSelectedTab &&\n"
+        "      _blockableOverlayState.middleBlocked.isFalse &&\n"
+        "      !_directImeActive.value;",
+        'desktop remote_page.dart _windowsCanFocusRemoteInput guard',
+    )
+    ds_remote = patch_once(
+        ds_remote,
+        "    final shouldFocus = lifecycleAllowsInput &&\n"
+        "        _isMacOSKeyboardContextActive &&\n"
+        "        !_macOSInputSuppressed &&\n"
+        "        _blockableOverlayState.middleBlocked.isFalse &&",
+        "    final shouldFocus = lifecycleAllowsInput &&\n"
+        "        _isMacOSKeyboardContextActive &&\n"
+        "        !_macOSInputSuppressed &&\n"
+        "        !_directImeActive.value &&\n"
+        "        _blockableOverlayState.middleBlocked.isFalse &&",
+        'desktop remote_page.dart _syncMacOSKeyboardGrab guard',
+    )
+    ds_remote = patch_once(
+        ds_remote,
+        "    stateGlobal.isFocused.value = false;\n"
+        "    _syncMacOSKeyboardGrab();",
+        "    stateGlobal.isFocused.value = false;\n"
+        "    if (_directImeActive.value) _directImeResetTick.value++;\n"
+        "    _syncMacOSKeyboardGrab();",
+        'desktop remote_page.dart onWindowBlur direct IME reset',
+    )
+    ds_remote = patch_once(
+        ds_remote,
+        "    _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);\n"
+        "  }\n\n"
+        "  @override\n"
+        "  void onWindowRestore()",
+        "    _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);\n"
+        "    if (_directImeActive.value &&\n"
+        "        _isSelectedTab &&\n"
+        "        _blockableOverlayState.middleBlocked.isFalse) {\n"
+        "      _directImeFocusTick.value++;\n"
+        "    }\n"
+        "  }\n\n"
+        "  @override\n"
+        "  void onWindowRestore()",
+        'desktop remote_page.dart onWindowFocus direct IME refocus',
+    )
+    ds_remote = patch_once(
+        ds_remote,
+        "    } else {\n"
+        "      if (!_rawKeyFocusNode.hasFocus) {\n"
+        "        _rawKeyFocusNode.requestFocus();\n"
+        "      }\n"
+        "      _ffi.inputModel.enterOrLeave(true);\n"
+        "    }",
+        "    } else if (!_directImeActive.value) {\n"
+        "      if (!_rawKeyFocusNode.hasFocus) {\n"
+        "        _rawKeyFocusNode.requestFocus();\n"
+        "      }\n"
+        "      _ffi.inputModel.enterOrLeave(true);\n"
+        "    }",
+        'desktop remote_page.dart enterView direct IME guard',
+    )
+    ds_remote = patch_once(
+        ds_remote,
+        "        if (isMacOS) {\n"
+        "          // Regions without matching enter/exit callbacks cannot safely own",
+        "        if (_directImeActive.value) {\n"
+        "          // Keep rdev::grab paused so mouse clicks work on remote while\n"
+        "          // local Direct IME keeps keyboard focus & resets its tail.\n"
+        "          _directImeResetTick.value++;\n"
+        "          _directImeFocusTick.value++;\n"
+        "        } else if (isMacOS) {\n"
+        "          // Regions without matching enter/exit callbacks cannot safely own",
+        'desktop remote_page.dart onPointerDown direct IME mouse passthrough',
+    )
+
+if '_directImeActive.dispose();' not in ds_remote:
+    ds_remote = patch_once(
+        ds_remote,
+        "    _rawKeyFocusNode.dispose();\n",
+        "    _rawKeyFocusNode.dispose();\n"
+        "    _directImeActive.dispose();\n"
+        "    _directImeResetTick.dispose();\n"
+        "    _directImeFocusTick.dispose();\n",
+        'desktop remote_page.dart dispose direct IME notifiers',
+    )
+
+if 'void _setDirectImeActive(bool active)' not in ds_remote:
     ds_remote = patch_once(
         ds_remote,
         """  Widget emptyOverlay() => BlockableOverlay(""",
-        """  void _beginBulkLocalInput() {
+        """  void _setDirectImeActive(bool active) {
+    if (_directImeActive.value == active) return;
+    _directImeActive.value = active;
+    _directImeResetTick.value++;
+    if (active) {
+      if (_rawKeyFocusNode.hasFocus) {
+        _rawKeyFocusNode.unfocus();
+      }
+      if (isMacOS) {
+        _syncMacOSKeyboardGrab();
+      } else {
+        _ffi.inputModel.enterOrLeave(false);
+      }
+      _directImeFocusTick.value++;
+    } else {
+      if (!mounted || _blockableOverlayState.middleBlocked.isTrue) return;
+      if (isMacOS) {
+        _macOSLocalFocusLost = false;
+        _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
+      } else if (isWindows) {
+        if (!_isWindowBlur && _windowsCanFocusRemoteInput) {
+          _rawKeyFocusNode.requestFocus();
+        }
+      } else if (_isSelectedTab) {
+        _rawKeyFocusNode.requestFocus();
+        _ffi.inputModel.enterOrLeave(true);
+      }
+    }
+  }
+
+  void _beginBulkLocalInput() {
+    _directImeResetTick.value++;
     _blockableOverlayState.setMiddleBlocked(true);
     if (_rawKeyFocusNode.hasFocus) {
       _rawKeyFocusNode.unfocus();
@@ -1059,6 +1296,10 @@ if 'void _beginBulkLocalInput()' not in ds_remote:
   void _endBulkLocalInput() {
     _blockableOverlayState.setMiddleBlocked(false);
     if (!mounted) return;
+    if (_directImeActive.value) {
+      _directImeFocusTick.value++;
+      return;
+    }
     if (isMacOS) {
       _macOSLocalFocusLost = false;
       _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
@@ -1075,7 +1316,7 @@ if 'void _beginBulkLocalInput()' not in ds_remote:
   }
 
   Widget emptyOverlay() => BlockableOverlay(""",
-        'desktop remote_page.dart _beginBulkLocalInput/_endBulkLocalInput',
+        'desktop remote_page.dart _setDirectImeActive/_beginBulkLocalInput/_endBulkLocalInput',
     )
 
 if 'DesktopFloatingOverlayLayer(' not in ds_remote:
@@ -1094,6 +1335,10 @@ if 'DesktopFloatingOverlayLayer(' not in ds_remote:
                       isRemoteFocused: () => _rawKeyFocusNode.hasPrimaryFocus,
                       onBeginLocalInput: _beginBulkLocalInput,
                       onEndLocalInput: _endBulkLocalInput,
+                      directImeActive: _directImeActive,
+                      onSetDirectImeActive: _setDirectImeActive,
+                      directImeResetTick: _directImeResetTick,
+                      directImeFocusTick: _directImeFocusTick,
                     )),
             ],
           ),""",
@@ -1193,7 +1438,8 @@ write_utf8(tp, ts)
 
 # ==============================================================================
 # 8. Patch src/keyboard/shortcuts.rs (unconditional Primary+Alt+Shift+B toggle
-#    for Bulk Input across remote/local focus without leaking keys to remote)
+#    for Bulk Input and Primary+Alt+Shift+I toggle for Direct Local IME across
+#    remote/local focus without leaking keys to remote)
 # ==============================================================================
 sp = up / 'src/keyboard/shortcuts.rs'
 sr = read_utf8(sp)
@@ -1202,8 +1448,9 @@ sr = patch_once(
     sr,
     '    pub const TOGGLE_VIEW_ONLY: &str          = "toggle_view_only";\n}',
     '    pub const TOGGLE_VIEW_ONLY: &str          = "toggle_view_only";\n'
-    '    pub const TOGGLE_BULK_INPUT: &str         = "toggle_bulk_input";\n}',
-    'shortcuts.rs action_id::TOGGLE_BULK_INPUT',
+    '    pub const TOGGLE_BULK_INPUT: &str         = "toggle_bulk_input";\n'
+    '    pub const TOGGLE_DIRECT_IME: &str         = "toggle_direct_ime";\n}',
+    'shortcuts.rs action_id::TOGGLE_BULK_INPUT/TOGGLE_DIRECT_IME',
 )
 
 sr = patch_once(
@@ -1225,7 +1472,8 @@ sr = patch_once(
     let key_name = event_to_key_name(event)?;
     let bindings = current();
     let is_bulk_key = key_name == "b";
-    if !is_bulk_key && (!bindings.enabled || bindings.pass_through) {
+    let is_direct_ime_key = key_name == "i";
+    if !is_bulk_key && !is_direct_ime_key && (!bindings.enabled || bindings.pass_through) {
         return None;
     }
     let (alt, ctrl, shift, command) =
@@ -1235,10 +1483,14 @@ sr = patch_once(
         && mods == [Modifier::Primary, Modifier::Alt, Modifier::Shift]
     {
         action_id::TOGGLE_BULK_INPUT
+    } else if is_direct_ime_key
+        && mods == [Modifier::Primary, Modifier::Alt, Modifier::Shift]
+    {
+        action_id::TOGGLE_DIRECT_IME
     } else {
         match_normalized(&key_name, &mods, &bindings)?
     };""",
-    'shortcuts.rs match_event toggle_bulk_input',
+    'shortcuts.rs match_event toggle_bulk_input/toggle_direct_ime',
 )
 
 sr = patch_once(
@@ -1252,10 +1504,11 @@ sr = patch_once(
     // A clipboard consent dialog can consume the trigger release. Web keeps
     // this action on key-down for browser clipboard user activation.
     action_id == action_id::TOGGLE_BULK_INPUT
+        || action_id == action_id::TOGGLE_DIRECT_IME
         || action_id == action_id::SEND_CLIPBOARD_KEYSTROKES
         || RELEASE_ACTION_IDS.contains(&action_id)
 }""",
-    'shortcuts.rs runs_on_release toggle_bulk_input',
+    'shortcuts.rs runs_on_release toggle_bulk_input/toggle_direct_ime',
 )
 
 write_utf8(sp, sr)
